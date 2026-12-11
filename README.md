@@ -102,6 +102,7 @@ The editor supports tabs, normal text selection/editing shortcuts, undo/redo thr
 - Opt-in FIM ghost-text spike with dedicated completion model settings, 250 ms debounce, inline dimmed rendering, Tab/word acceptance, stale-response rejection, and request/accept/dismiss/stale/latency metrics
 - UTF-8 text files up to 2 MiB editable (binary/larger files: read-only preview)
 - Minimap with viewport indicator (Settings toggle, persisted)
+- Split editor: two panes on the active file (header Split button or Settings), independent cursors/scroll per pane, one shared buffer/dirty/LSP flow; the primary pane keeps gutter, minimap, and ghost text. (Multi-cursor is not supported — egui's `TextEdit` is single-cursor.)
 - Streaming Ollama chat over NDJSON on a two-thread Tokio runtime
 - Local model discovery via Ollama `/api/tags`: agent and ghost-text model dropdowns populated from installed models with size/parameter/quantization labels, a serving-status note (provider, host, model count, or unreachable reason), manual refresh, and automatic refresh after host edits
 - First-run Setup wizard: Ollama/rust-analyzer detection with plain-language fixes, in-app model pulls with progress/cancel (recommended models annotated), rust-analyzer install button, and auto-open when prerequisites are missing

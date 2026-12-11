@@ -60,6 +60,9 @@ pub struct SessionSettings {
     /// Editor minimap visibility (default on when unset).
     #[serde(default)]
     pub minimap_enabled: Option<bool>,
+    /// Split editor (second pane on the active document; default off).
+    #[serde(default)]
+    pub split_editor: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -87,6 +90,7 @@ impl Default for SessionSettings {
             ghost_metrics: None,
             provider: None,
             minimap_enabled: None,
+            split_editor: None,
         }
     }
 }
@@ -185,6 +189,7 @@ mod tests {
             }),
             provider: Some("openai".to_owned()),
             minimap_enabled: Some(false),
+            split_editor: Some(true),
         };
         settings.save_to(&path).unwrap();
         let loaded = SessionSettings::load_from(&path).unwrap();
@@ -206,6 +211,7 @@ mod tests {
         assert_eq!(ghost.last_latency_ms, Some(320));
         assert_eq!(loaded.provider.as_deref(), Some("openai"));
         assert_eq!(loaded.minimap_enabled, Some(false));
+        assert_eq!(loaded.split_editor, Some(true));
     }
 
     #[test]

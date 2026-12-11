@@ -65,7 +65,7 @@ Honest v1 limits: **one server per workspace** (a mixed Rust+Python repo gets ru
 
 ## P1 — needed for daily comfort
 
-- Split panes; multi-cursor
+- Split panes ✅ 0.26 (two panes on the active file, independent cursor/scroll); multi-cursor — not feasible on egui `TextEdit` (single cursor), needs a custom editor widget
 - Settings UI: font size, theme, keybindings reference, word-wrap toggle — ✅ 0.22 (persisted; theme-aware palettes; ghost metrics now persist too)
 - Hosted/BYOK provider option for users without a capable GPU (keeps local as default) — ✅ 0.24 (OpenAI-compatible agent chat; key from `FORGE_API_KEY` env, never persisted; FIM/embeddings/summary stay local)
 - Minimap ✅ 0.25 (cached line strip + viewport indicator); bracket matching ✅ 0.23, larger/binary handling ✅ 0.23 (2 MiB editable cap + read-only previews)

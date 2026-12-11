@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-10, Forge 0.25.0)
+## Current state (2026-12-10, Forge 0.26.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -103,6 +103,11 @@ living state files — update them after changes.
   (path routing, per-file encodings recorded by serving actors, shared
   epoch, TS7 preflight message); editor minimap (cached per revision,
   viewport indicator, Settings toggle).
+- Split editor (0.26): two panes on the active document (primary keeps
+  gutter/minimap/ghost; secondary independent cursor/scroll; edits merge
+  into one dirty/LSP flow), toggled from editor header or Settings and
+  persisted. Multi-cursor: not possible on egui `TextEdit` (single
+  cursor) — needs a custom editor widget; do not claim it.
 
 ## Validation commands
 
@@ -132,9 +137,9 @@ cargo build --release
 
 1. Ghost-text default-on decision once persisted metrics qualify
    (Settings → Ghost Text Metrics shows the live recommendation)
-2. Remaining P1: split panes (multi-cursor needs a custom editor widget),
-   TS 7 support when typescript-language-server grows it; live-verify
-   hosted provider with a real API key (guarded ignored test exists)
+2. Remaining P1: multi-cursor (needs custom editor widget), TS 7 support
+   when typescript-language-server grows it; live-verify hosted provider
+   with a real API key (guarded ignored test exists)
 
 ## Invariants not to break
 

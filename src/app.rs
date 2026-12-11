@@ -135,6 +135,30 @@ enum ExplorerAction {
     },
 }
 
+struct EditorPaneOutput {
+    changed: bool,
+    focused: bool,
+    cursor_range: Option<CCursorRange>,
+    galley: Option<std::sync::Arc<egui::Galley>>,
+    galley_pos: egui::Pos2,
+    rect: egui::Rect,
+    frame_rect: egui::Rect,
+}
+
+impl Default for EditorPaneOutput {
+    fn default() -> Self {
+        Self {
+            changed: false,
+            focused: false,
+            cursor_range: None,
+            galley: None,
+            galley_pos: egui::Pos2::ZERO,
+            rect: egui::Rect::NOTHING,
+            frame_rect: egui::Rect::NOTHING,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RunForm {
     name: String,
@@ -369,6 +393,7 @@ pub struct ForgeApp {
     word_wrap: bool,
     minimap_enabled: bool,
     minimap_cache: Option<(PathBuf, u64, Vec<(u16, Color32)>)>,
+    split_editor: bool,
     theme_setting: String,
     theme_is_dark: bool,
     persisted_ghost: GhostSnapshot,
@@ -404,6 +429,10 @@ impl ForgeApp {
             .as_ref()
             .and_then(|settings| settings.minimap_enabled)
             .unwrap_or(true);
+        let split_editor = session_settings
+            .as_ref()
+            .and_then(|settings| settings.split_editor)
+            .unwrap_or(false);
         let theme_setting = session_settings
             .as_ref()
             .and_then(|settings| settings.theme.clone())
@@ -660,6 +689,7 @@ impl ForgeApp {
             word_wrap,
             minimap_enabled,
             minimap_cache: None,
+            split_editor,
             theme_setting,
             theme_is_dark,
             persisted_ghost,
@@ -719,6 +749,7 @@ impl ForgeApp {
             editor_font_size: Some(self.editor_font_size),
             word_wrap: Some(self.word_wrap),
             minimap_enabled: Some(self.minimap_enabled),
+            split_editor: Some(self.split_editor),
             theme: Some(self.theme_setting.clone()),
             ghost_metrics: Some(GhostMetrics {
                 requests: self.ghost_requests,
@@ -4028,6 +4059,7 @@ impl ForgeApp {
         let mut back = false;
         let mut forward = false;
         let mut find_toggle = false;
+        let mut split_toggle = false;
         let document = &mut self.documents[index];
         let mut decorations: Vec<DiagnosticDecoration> = {
             let store = read_store(&self.diagnostics);
@@ -4118,6 +4150,13 @@ impl ForgeApp {
             if ui.small_button("Find  ⌘F").clicked() {
                 find_toggle = true;
             }
+            if ui
+                .small_button(if self.split_editor { "Unsplit" } else { "Split" })
+                .on_hover_text("Toggle split editor (two panes on this file)")
+                .clicked()
+            {
+                split_toggle = true;
+            }
         });
 
         if document.read_only() {
@@ -4173,52 +4212,85 @@ impl ForgeApp {
             state.store(ui.ctx(), editor_id);
         }
 
-        let mut layout = document.layout().clone();
+        // One or two panes on the same buffer (split editor, 0.26). The
+        // primary pane keeps the gutter, ghost text, and minimap; the
+        // secondary is a plain second view with its own cursor/scroll.
+        // Edits from either pane merge into the same dirty/LSP flow.
         let word_wrap = self.word_wrap;
-        let mut layouter = |ui: &egui::Ui, _text: &dyn egui::TextBuffer, wrap_width: f32| {
-            layout.wrap.max_width = wrap_max_width(word_wrap, wrap_width);
-            ui.fonts_mut(|fonts| fonts.layout_job(layout.clone()))
+        let split_editor = self.split_editor;
+        let secondary_id = egui::Id::unique(("code_editor_split", &document.path));
+        let mut render_pane = |ui: &mut egui::Ui,
+                               pane_id: egui::Id,
+                               scroll_salt: &str,
+                               gutter: bool|
+         -> EditorPaneOutput {
+            let mut layout = document.layout().clone();
+            let mut layouter =
+                |ui: &egui::Ui, _text: &dyn egui::TextBuffer, wrap_width: f32| {
+                    layout.wrap.max_width = wrap_max_width(word_wrap, wrap_width);
+                    ui.fonts_mut(|fonts| fonts.layout_job(layout.clone()))
+                };
+            let editor_size = ui.available_size();
+            let mut output = EditorPaneOutput::default();
+            ScrollArea::both()
+                .id_salt(scroll_salt)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let frame_response = egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: if gutter { 54 } else { 8 },
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            let text_output = TextEdit::multiline(&mut document.buffer)
+                                .id(pane_id)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .min_size(editor_size)
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            output.focused = text_output.response.has_focus();
+                            output.cursor_range = text_output.cursor_range;
+                            output.galley = Some(text_output.galley.clone());
+                            output.galley_pos = text_output.galley_pos;
+                            output.rect = text_output.response.rect;
+                            if text_output.response.changed() {
+                                document.mark_dirty();
+                                document.bump_lsp_version();
+                                output.changed = true;
+                            }
+                        });
+                    output.frame_rect = frame_response.response.rect;
+                });
+            output
         };
-        let editor_size = ui.available_size();
-        let mut changed = false;
-        let mut output_cursor = None;
-        let mut output_galley = None;
-        let mut output_galley_pos = egui::Pos2::ZERO;
-        let mut output_rect = egui::Rect::NOTHING;
-        let mut editor_focused = false;
-        let mut editor_frame_rect = egui::Rect::NOTHING;
-        ScrollArea::both()
-            .id_salt("code_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let frame_response = egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: 54,
-                        right: 0,
-                        top: 0,
-                        bottom: 0,
-                    })
-                    .show(ui, |ui| {
-                        let output = TextEdit::multiline(&mut document.buffer)
-                            .id(editor_id)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .min_size(editor_size)
-                            .layouter(&mut layouter)
-                            .show(ui);
-                        editor_focused = output.response.has_focus();
-                        output_cursor = output.cursor_range;
-                        output_galley = Some(output.galley.clone());
-                        output_galley_pos = output.galley_pos;
-                        output_rect = output.response.rect;
-                        if output.response.changed() {
-                            document.mark_dirty();
-                            document.bump_lsp_version();
-                            changed = true;
-                        }
-                    });
-                editor_frame_rect = frame_response.response.rect;
-            });
+        let (primary_output, secondary_output) = if split_editor {
+            ui.columns(2, |columns| {
+                let primary = render_pane(&mut columns[0], editor_id, "code_scroll", true);
+                let secondary =
+                    render_pane(&mut columns[1], secondary_id, "code_scroll_split", false);
+                (primary, Some(secondary))
+            })
+        } else {
+            (render_pane(ui, editor_id, "code_scroll", true), None)
+        };
+        let changed = primary_output.changed
+            || secondary_output.as_ref().is_some_and(|pane| pane.changed);
+        let editor_focused = primary_output.focused
+            || secondary_output.as_ref().is_some_and(|pane| pane.focused);
+        let output_cursor = if primary_output.focused {
+            primary_output.cursor_range
+        } else if secondary_output.as_ref().is_some_and(|pane| pane.focused) {
+            secondary_output.as_ref().and_then(|pane| pane.cursor_range)
+        } else {
+            primary_output.cursor_range
+        };
+        let output_galley = primary_output.galley.clone();
+        let output_galley_pos = primary_output.galley_pos;
+        let output_rect = primary_output.rect;
+        let editor_frame_rect = primary_output.frame_rect;
         self.editor_focused = editor_focused;
 
         let previous_cursor = self.cursor_location.clone();
@@ -4428,6 +4500,10 @@ impl ForgeApp {
         }
         if find_toggle {
             self.toggle_find(false);
+        }
+        if split_toggle {
+            self.split_editor = !self.split_editor;
+            self.mark_session_dirty();
         }
         if definition {
             self.request_definition();
@@ -5932,6 +6008,12 @@ impl ForgeApp {
             self.mark_session_dirty();
         }
         if ui.checkbox(&mut self.minimap_enabled, "Minimap").changed() {
+            self.mark_session_dirty();
+        }
+        if ui
+            .checkbox(&mut self.split_editor, "Split editor (two panes on the active file)")
+            .changed()
+        {
             self.mark_session_dirty();
         }
         ui.add_space(4.0);
