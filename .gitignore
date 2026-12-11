@@ -5,3 +5,4 @@ dist/
 # Sibling standalone projects that live in this folder; not part of Forge.
 /polybot/
 /filemap/
+/rea/
