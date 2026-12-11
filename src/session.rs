@@ -53,6 +53,10 @@ pub struct SessionSettings {
     pub theme: Option<String>,
     #[serde(default)]
     pub ghost_metrics: Option<GhostMetrics>,
+    /// Chat provider: "ollama" (default) | "openai". API keys are never
+    /// stored here — they come from the environment at submit time.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -78,6 +82,7 @@ impl Default for SessionSettings {
             word_wrap: None,
             theme: None,
             ghost_metrics: None,
+            provider: None,
         }
     }
 }
@@ -174,6 +179,7 @@ mod tests {
                 stale: 5,
                 last_latency_ms: Some(320),
             }),
+            provider: Some("openai".to_owned()),
         };
         settings.save_to(&path).unwrap();
         let loaded = SessionSettings::load_from(&path).unwrap();
@@ -193,6 +199,7 @@ mod tests {
             (10, 4, 2, 1, 5)
         );
         assert_eq!(ghost.last_latency_ms, Some(320));
+        assert_eq!(loaded.provider.as_deref(), Some("openai"));
     }
 
     #[test]

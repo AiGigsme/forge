@@ -23,10 +23,63 @@ use crate::{
 const MAX_AGENT_STEPS: usize = 8;
 const ACTIVE_FILE_CONTEXT_CHARS: usize = 30_000;
 
+/// Chat provider for the agent loop (Forge 0.24). Local Ollama stays the
+/// default; hosted mode speaks the OpenAI-compatible Chat Completions
+/// streaming API. Ghost-text FIM, embeddings, and the Analyzer summary
+/// remain Ollama-only in this slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProviderKind {
+    #[default]
+    Ollama,
+    OpenAiCompatible,
+}
+
+impl ProviderKind {
+    pub fn from_setting(setting: &str) -> Self {
+        match setting {
+            "openai" => Self::OpenAiCompatible,
+            _ => Self::Ollama,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::OpenAiCompatible => "openai",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::OpenAiCompatible => "Hosted API",
+        }
+    }
+}
+
+/// API key for hosted mode, from the environment Forge was launched with
+/// (`FORGE_API_KEY` preferred, else `OPENAI_API_KEY`). Keys are never
+/// persisted by Forge.
+pub fn resolve_api_key() -> String {
+    for variable in ["FORGE_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(value) = std::env::var(variable) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     pub host: String,
     pub model: String,
+    pub provider: ProviderKind,
+    /// Hosted-mode credential, resolved from the environment at submit
+    /// time (never persisted). Empty in Ollama mode.
+    pub api_key: String,
 }
 
 impl Default for AgentConfig {
@@ -36,6 +89,8 @@ impl Default for AgentConfig {
                 .unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned()),
             model: std::env::var("FORGE_MODEL")
                 .unwrap_or_else(|_| "qwen3-coder:30b".to_owned()),
+            provider: ProviderKind::Ollama,
+            api_key: String::new(),
         }
     }
 }
@@ -342,6 +397,125 @@ struct StreamedResponse {
     stopped: bool,
 }
 
+#[derive(Default)]
+struct PartialToolCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+/// Accumulates an OpenAI-compatible SSE chat stream: content deltas plus
+/// fragmented tool calls (id/name in early chunks, arguments appended by
+/// index). Pure and unit-tested against realistic chunk shapes.
+#[derive(Default)]
+struct OpenAiStreamAccumulator {
+    content: String,
+    calls: std::collections::BTreeMap<usize, PartialToolCall>,
+}
+
+impl OpenAiStreamAccumulator {
+    /// Feed one SSE `data:` payload. Returns the new content text to emit
+    /// as a token (empty for tool-only chunks and `[DONE]`).
+    fn feed_data(&mut self, data: &str) -> Result<String> {
+        if data == "[DONE]" || data.is_empty() {
+            return Ok(String::new());
+        }
+        let value: Value =
+            serde_json::from_str(data).context("invalid JSON in hosted API stream")?;
+        if let Some(error) = value.get("error") {
+            bail!(
+                "Hosted API error: {}",
+                error["message"].as_str().unwrap_or("unknown error")
+            );
+        }
+        let mut delta_text = String::new();
+        if let Some(delta) = value.pointer("/choices/0/delta") {
+            if let Some(text) = delta["content"].as_str() {
+                delta_text = text.to_owned();
+                self.content.push_str(text);
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for part in calls {
+                    let index = part["index"].as_u64().unwrap_or(0) as usize;
+                    let entry = self.calls.entry(index).or_default();
+                    if let Some(id) = part["id"].as_str() {
+                        entry.id = Some(id.to_owned());
+                    }
+                    if let Some(function) = part.get("function") {
+                        if let Some(name) = function["name"].as_str() {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(arguments) = function["arguments"].as_str() {
+                            entry.arguments.push_str(arguments);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(delta_text)
+    }
+
+    fn finish(self) -> (String, Vec<ToolCall>) {
+        let calls = self
+            .calls
+            .into_values()
+            .map(|partial| ToolCall {
+                id: partial.id,
+                function: ToolFunction {
+                    name: partial.name,
+                    arguments: if partial.arguments.trim().is_empty() {
+                        json!({})
+                    } else {
+                        Value::String(partial.arguments)
+                    },
+                },
+            })
+            .collect();
+        (self.content, calls)
+    }
+}
+
+fn openai_chat_url(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_owned()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+fn openai_tool_call_json(call: &ToolCall, index: usize) -> Value {
+    let id = call
+        .id
+        .clone()
+        .unwrap_or_else(|| format!("call_{index}"));
+    let arguments = match &call.function.arguments {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {"name": call.function.name, "arguments": arguments},
+    })
+}
+
+fn tool_message_for(provider: ProviderKind, call: &ToolCall, index: usize, output: String) -> Value {
+    match provider {
+        ProviderKind::Ollama => tool_message(call, output),
+        ProviderKind::OpenAiCompatible => json!({
+            "role": "tool",
+            "tool_call_id": call
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("call_{index}")),
+            "content": output,
+        }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_agent(
     client: reqwest::Client,
@@ -368,45 +542,84 @@ async fn run_agent(
         let mut request_messages = Vec::with_capacity(messages.len() + 1);
         request_messages.push(json!({"role": "system", "content": system_prompt}));
         request_messages.extend(messages.clone());
-        let request = json!({
-            "model": config.model.trim(),
-            "messages": request_messages,
-            "tools": tool_definitions(),
-            "stream": true,
-        });
-
+        let (endpoint, request, needs_key) = match config.provider {
+            ProviderKind::Ollama => (
+                chat_url(&config.host),
+                json!({
+                    "model": config.model.trim(),
+                    "messages": request_messages,
+                    "tools": tool_definitions(),
+                    "stream": true,
+                }),
+                false,
+            ),
+            ProviderKind::OpenAiCompatible => {
+                if config.api_key.trim().is_empty() {
+                    bail!(
+                        "Hosted API mode needs an API key: set FORGE_API_KEY (or OPENAI_API_KEY) in the environment Forge was launched from"
+                    );
+                }
+                (
+                    openai_chat_url(&config.host),
+                    json!({
+                        "model": config.model.trim(),
+                        "messages": request_messages,
+                        "tools": tool_definitions(),
+                        "stream": true,
+                    }),
+                    true,
+                )
+            }
+        };
+        let mut outgoing = client.post(&endpoint).json(&request);
+        if needs_key {
+            outgoing = outgoing.header(
+                "Authorization",
+                format!("Bearer {}", config.api_key.trim()),
+            );
+        }
         let response = tokio::select! {
             biased;
             _ = wait_for_cancel(&cancel) => return Ok(RunOutcome::Stopped(messages)),
-            response = client
-                .post(chat_url(&config.host))
-                .json(&request)
-                .send() => response
-                .with_context(|| {
-                    format!(
+            response = outgoing.send() => response
+                .with_context(|| match config.provider {
+                    ProviderKind::Ollama => format!(
                         "could not reach Ollama at {}; start it with `ollama serve`",
                         config.host
-                    )
+                    ),
+                    ProviderKind::OpenAiCompatible => format!(
+                        "could not reach hosted API at {endpoint}; check the base URL and network"
+                    ),
                 })?,
         };
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            bail!(
-                "Ollama returned HTTP {status}: {}. Check that `{}` is installed with `ollama list`.",
-                body.trim(),
-                config.model
-            );
+            match config.provider {
+                ProviderKind::Ollama => {
+                    bail!(
+                        "Ollama returned HTTP {status}: {}. Check that `{}` is installed with `ollama list`.",
+                        body.trim(),
+                        config.model
+                    );
+                }
+                ProviderKind::OpenAiCompatible => {
+                    bail!(
+                        "Hosted API returned HTTP {status}: {}. Check the base URL, model name, and API key.",
+                        body.trim()
+                    );
+                }
+            }
         }
 
-        let streamed = stream_response(
-            response,
-            &sender,
-            &context,
-            generation,
-            &cancel,
-        )
-        .await?;
+        let streamed = match config.provider {
+            ProviderKind::Ollama => {
+                stream_response(response, &sender, &context, generation, &cancel).await?
+            }
+            ProviderKind::OpenAiCompatible => {
+                stream_openai_response(response, &sender, &context, generation, &cancel).await?
+            }
+        };
         if streamed.stopped {
             return Ok(RunOutcome::Stopped(messages));
         }
@@ -416,7 +629,17 @@ async fn run_agent(
             "content": streamed.content,
         });
         if !streamed.tool_calls.is_empty() {
-            assistant["tool_calls"] = serde_json::to_value(&streamed.tool_calls)?;
+            assistant["tool_calls"] = match config.provider {
+                ProviderKind::Ollama => serde_json::to_value(&streamed.tool_calls)?,
+                ProviderKind::OpenAiCompatible => Value::Array(
+                    streamed
+                        .tool_calls
+                        .iter()
+                        .enumerate()
+                        .map(|(index, call)| openai_tool_call_json(call, index))
+                        .collect(),
+                ),
+            };
         }
         messages.push(assistant);
 
@@ -425,7 +648,7 @@ async fn run_agent(
         }
 
         let mut stop_for_review = false;
-        for call in streamed.tool_calls {
+        for (call_index, call) in streamed.tool_calls.into_iter().enumerate() {
             let name = call.function.name.clone();
             emit(
                 &sender,
@@ -445,7 +668,7 @@ async fn run_agent(
                         output: output.clone(),
                     },
                 );
-                messages.push(tool_message(&call, output));
+                messages.push(tool_message_for(config.provider, &call, call_index, output));
                 continue;
             }
             let arguments = match normalize_arguments(call.function.arguments.clone()) {
@@ -462,7 +685,7 @@ async fn run_agent(
                             output: output.clone(),
                         },
                     );
-                    messages.push(tool_message(&call, output));
+                    messages.push(tool_message_for(config.provider, &call, call_index, output));
                     continue;
                 }
             };
@@ -507,7 +730,7 @@ async fn run_agent(
                             output: execution.output.clone(),
                         },
                     );
-                    messages.push(tool_message(&call, execution.output));
+                    messages.push(tool_message_for(config.provider, &call, call_index, execution.output));
                 }
                 Err(error) => {
                     let output = json!({"error": error}).to_string();
@@ -521,7 +744,7 @@ async fn run_agent(
                             output: output.clone(),
                         },
                     );
-                    messages.push(tool_message(&call, output));
+                    messages.push(tool_message_for(config.provider, &call, call_index, output));
                 }
             }
 
@@ -603,6 +826,73 @@ async fn stream_response(
         tool_calls,
         stopped: false,
     })
+}
+
+async fn stream_openai_response(
+    response: reqwest::Response,
+    sender: &std::sync::mpsc::Sender<AgentEventEnvelope>,
+    context: &Context,
+    generation: u64,
+    cancel: &AtomicBool,
+) -> Result<StreamedResponse> {
+    let mut stream = response.bytes_stream();
+    let mut buffered = Vec::new();
+    let mut accumulator = OpenAiStreamAccumulator::default();
+    let mut done = false;
+
+    while !done {
+        let chunk = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel) => {
+                let (content, tool_calls) = accumulator.finish();
+                return Ok(StreamedResponse {
+                    content,
+                    tool_calls,
+                    stopped: true,
+                });
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        buffered.extend_from_slice(&chunk.context("failed while reading hosted API stream")?);
+        while let Some(newline) = buffered.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<_> = buffered.drain(..=newline).collect();
+            if let Some(data) = sse_data_payload(&line) {
+                if data == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                let delta = accumulator.feed_data(data)?;
+                if !delta.is_empty() {
+                    emit(sender, context, generation, AgentEvent::Token(delta));
+                }
+            }
+        }
+    }
+    if !done && !buffered.is_empty() {
+        if let Some(data) = sse_data_payload(&buffered) {
+            if data != "[DONE]" {
+                let delta = accumulator.feed_data(data)?;
+                if !delta.is_empty() {
+                    emit(sender, context, generation, AgentEvent::Token(delta));
+                }
+            }
+        }
+    }
+    let (content, tool_calls) = accumulator.finish();
+    Ok(StreamedResponse {
+        content,
+        tool_calls,
+        stopped: false,
+    })
+}
+
+/// Extract the payload of an SSE `data:` line, if this line is one.
+fn sse_data_payload(line: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(trim_ascii_whitespace(line)).ok()?;
+    text.strip_prefix("data:").map(str::trim)
 }
 
 async fn wait_for_cancel(cancel: &AtomicBool) {
@@ -911,6 +1201,83 @@ mod tests {
         assert_eq!(models[0].name, "phi4-mini:latest");
         assert_eq!(models[1].name, "qwen3:8b");
         assert_eq!(models[1].size_label(), "5.2 GB • 8.2B • Q4_K_M");
+    }
+
+    #[test]
+    fn openai_accumulator_assembles_content_and_fragmented_tool_calls() {
+        let chunks = [
+            r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"lo"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"list_files","arguments":"{}"}}]}}]}"#,
+        ];
+        let mut accumulator = OpenAiStreamAccumulator::default();
+        let mut emitted = String::new();
+        for chunk in chunks {
+            emitted.push_str(&accumulator.feed_data(chunk).unwrap());
+        }
+        assert_eq!(accumulator.feed_data("[DONE]").unwrap(), "");
+        assert_eq!(emitted, "Hello");
+        let (content, calls) = accumulator.finish();
+        assert_eq!(content, "Hello");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.as_deref(), Some("call_1"));
+        assert_eq!(calls[0].function.name, "read_file");
+        let normalized = normalize_arguments(calls[0].function.arguments.clone()).unwrap();
+        assert_eq!(normalized["path"], "a.rs");
+        assert_eq!(calls[1].function.name, "list_files");
+    }
+
+    #[test]
+    fn openai_accumulator_surfaces_error_payloads() {
+        let mut accumulator = OpenAiStreamAccumulator::default();
+        let error = accumulator
+            .feed_data(r#"{"error":{"message":"bad key"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("bad key"), "{error}");
+        assert!(accumulator.feed_data("{not json").is_err());
+    }
+
+    #[test]
+    fn openai_urls_and_tool_shapes() {
+        assert_eq!(
+            openai_chat_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat_url("https://api.openai.com"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat_url("https://api.openai.com/v1/chat/completions/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        let call = ToolCall {
+            id: Some("call_9".to_owned()),
+            function: ToolFunction {
+                name: "read_file".to_owned(),
+                arguments: json!({"path": "a.rs"}),
+            },
+        };
+        let json_call = openai_tool_call_json(&call, 0);
+        assert_eq!(json_call["id"], "call_9");
+        assert_eq!(json_call["type"], "function");
+        assert_eq!(json_call["function"]["arguments"], "{\"path\":\"a.rs\"}");
+        let message = tool_message_for(ProviderKind::OpenAiCompatible, &call, 0, "contents".to_owned());
+        assert_eq!(message["tool_call_id"], "call_9");
+        assert!(message.get("tool_name").is_none());
+        let ollama_message = tool_message_for(ProviderKind::Ollama, &call, 0, "contents".to_owned());
+        assert_eq!(ollama_message["tool_name"], "read_file");
+    }
+
+    #[test]
+    fn sse_data_payload_extraction() {
+        assert_eq!(sse_data_payload(b"data: {\"a\":1}\n"), Some("{\"a\":1}"));
+        assert_eq!(sse_data_payload(b"event: ping\n"), None);
+        assert_eq!(sse_data_payload(b"\n"), None);
     }
 
     #[test]

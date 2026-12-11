@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     agent::{
         ActiveFileContext, AgentConfig, AgentEvent, AgentHandle, LocalModel, ModelCatalogHandle,
+        ProviderKind,
     },
     analyzer::{
         AnalysisReport, AnalyzerEvent, AnalyzerHandle, AnalyzerStore, Severity, SummaryConfig,
@@ -426,6 +427,9 @@ impl ForgeApp {
             if !settings.host.trim().is_empty() {
                 config.host = settings.host.clone();
             }
+            if let Some(provider) = &settings.provider {
+                config.provider = ProviderKind::from_setting(provider);
+            }
         }
         let catalog_host = config.host.clone();
         let show_problems = session_settings
@@ -715,6 +719,7 @@ impl ForgeApp {
                 stale: self.ghost_stale,
                 last_latency_ms: self.ghost_last_latency_ms,
             }),
+            provider: Some(self.config.provider.as_str().to_owned()),
         };
         match settings.save() {
             Ok(()) => {
@@ -2444,8 +2449,10 @@ impl ForgeApp {
                 content: document.buffer.text().to_owned(),
             })
         });
+        let mut agent_config = self.config.clone();
+        agent_config.api_key = crate::agent::resolve_api_key();
         self.agent.submit(
-            self.config.clone(),
+            agent_config,
             self.workspace.clone(),
             self.diagnostics.clone(),
             self.conversation.clone(),
@@ -2600,7 +2607,7 @@ impl ForgeApp {
         }
         if self.config.model.trim().is_empty() {
             self.chat
-                .push(ChatEntry::Error("Enter an Ollama model name first.".to_owned()));
+                .push(ChatEntry::Error("Enter a model name first.".to_owned()));
             return;
         }
 
@@ -2618,8 +2625,10 @@ impl ForgeApp {
         self.busy = true;
         self.status = format!("Waiting for {}…", self.config.model);
         let generation = self.task.begin_agent();
+        let mut agent_config = self.config.clone();
+        agent_config.api_key = crate::agent::resolve_api_key();
         self.agent.submit(
-            self.config.clone(),
+            agent_config,
             self.workspace.clone(),
             self.diagnostics.clone(),
             self.conversation.clone(),
@@ -6417,6 +6426,7 @@ impl ForgeApp {
     fn show_agent_panel(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let mut send = false;
+        let mut provider_choice: Option<ProviderKind> = None;
         egui::Panel::right("agent_panel")
             .default_size(self.agent_panel_width)
             .min_size(300.0)
@@ -6429,20 +6439,65 @@ impl ForgeApp {
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label("Provider");
+                    if ui
+                        .selectable_label(
+                            self.config.provider == ProviderKind::Ollama,
+                            "Local (Ollama)",
+                        )
+                        .clicked()
+                    {
+                        provider_choice = Some(ProviderKind::Ollama);
+                    }
+                    if ui
+                        .selectable_label(
+                            self.config.provider == ProviderKind::OpenAiCompatible,
+                            "Hosted API (BYOK)",
+                        )
+                        .on_hover_text(
+                            "OpenAI-compatible chat completions. API key comes from the FORGE_API_KEY environment variable; ghost text, embeddings, and the Analyzer summary still use local Ollama.",
+                        )
+                        .clicked()
+                    {
+                        provider_choice = Some(ProviderKind::OpenAiCompatible);
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label("Model");
-                    let changed = show_model_picker(
-                        ui,
-                        "agent_model",
-                        &mut self.config.model,
-                        &self.local_models,
-                        None,
-                    );
-                    if changed {
-                        self.mark_session_dirty();
+                    if self.config.provider == ProviderKind::OpenAiCompatible {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.config.model)
+                                .hint_text("e.g. gpt-4o-mini")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if response.changed() {
+                            self.mark_session_dirty();
+                        }
+                    } else {
+                        let changed = show_model_picker(
+                            ui,
+                            "agent_model",
+                            &mut self.config.model,
+                            &self.local_models,
+                            None,
+                        );
+                        if changed {
+                            self.mark_session_dirty();
+                        }
                     }
                 });
                 {
-                    let note = self.serving_note();
+                    let note = if self.config.provider == ProviderKind::OpenAiCompatible {
+                        if crate::agent::resolve_api_key().is_empty() {
+                            "Hosted API: no FORGE_API_KEY/OPENAI_API_KEY in the environment — set one before sending"
+                                .to_owned()
+                        } else {
+                            "Hosted API (OpenAI-compatible): key from environment; ghost text, embeddings, and Analyzer summary still use local Ollama"
+                                .to_owned()
+                        }
+                    } else {
+                        self.serving_note()
+                    };
                     let loading = self.catalog_loading;
                     let has_error = self.catalog_error.is_some();
                     ui.horizontal(|ui| {
@@ -6455,20 +6510,28 @@ impl ForgeApp {
                             Color32::from_rgb(145, 155, 175)
                         };
                         ui.label(RichText::new(note).small().color(color));
-                        if ui.small_button("Refresh").clicked() {
+                        if self.config.provider == ProviderKind::Ollama
+                            && ui.small_button("Refresh").clicked()
+                        {
                             self.refresh_model_catalog(ui.ctx());
                         }
                     });
                 }
                 egui::CollapsingHeader::new("Connection").show(ui, |ui| {
-                    ui.label("Ollama host");
+                    ui.label(if self.config.provider == ProviderKind::OpenAiCompatible {
+                        "API base URL (e.g. https://api.openai.com/v1)"
+                    } else {
+                        "Ollama host"
+                    });
                     let response = ui.add_enabled(
                         !self.busy,
                         TextEdit::singleline(&mut self.config.host).desired_width(f32::INFINITY),
                     );
                     if response.changed() {
                         self.mark_session_dirty();
-                        self.catalog_due = Some(Instant::now() + Duration::from_millis(600));
+                        if self.config.provider == ProviderKind::Ollama {
+                            self.catalog_due = Some(Instant::now() + Duration::from_millis(600));
+                        }
                     }
                 });
                 egui::CollapsingHeader::new("Ghost text (spike)").show(ui, |ui| {
@@ -6557,6 +6620,25 @@ impl ForgeApp {
                     ui.label(RichText::new("No shell tool • edits need review").small());
                 });
             });
+
+        if let Some(kind) = provider_choice {
+            if kind != self.config.provider {
+                self.config.provider = kind;
+                self.config.host = match kind {
+                    ProviderKind::OpenAiCompatible
+                        if self.config.host.contains("11434") =>
+                    {
+                        "https://api.openai.com/v1".to_owned()
+                    }
+                    ProviderKind::Ollama if self.config.host.contains("openai.com") => {
+                        "http://127.0.0.1:11434".to_owned()
+                    }
+                    _ => self.config.host.clone(),
+                };
+                self.mark_session_dirty();
+                self.status = format!("Agent provider: {}", kind.label());
+            }
+        }
 
         let keyboard_send = context.input(|input| {
             input.modifiers.command && input.key_pressed(egui::Key::Enter)

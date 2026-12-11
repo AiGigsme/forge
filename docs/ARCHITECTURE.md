@@ -120,7 +120,7 @@ Commands are structured `program + args`, never shell strings. The model can sta
 - `src/task.rs`: explicit agent task states and transitions for running, edit review, command approval, verification, completion, failure, and cancellation.
 - `src/workspace.rs`: canonical workspace boundary, file-tree scanning, ignored-file walking, reusable `list_all_files`/`search_workspace` APIs, diagnostic queries, and tool implementations. `propose_edit` and `request_command` return staged data only; neither writes files nor starts commands. User-facing explorer operations (`create_file`, `create_dir`, `rename_path`, `delete_path`) validate containment through the nearest existing ancestor, refuse existing targets and `..`/absolute paths, and address symlinks themselves rather than their targets on rename/delete.
 - `src/proposal.rs`: single-file edits and coordinated `EditBatch` values with existence metadata, duplicate-path validation, and `similar`-generated unified diffs.
-- `src/agent.rs`: Ollama HTTP client, UTF-8-safe NDJSON stream framing, conversation/tool messages, cancellation, generation-scoped envelopes, the agent step limit, and local model discovery (`/api/tags` parsing into size-labeled `LocalModel` entries for dropdowns). `get_diagnostics` reads the shared LSP snapshot without holding its lock during unrelated file tools. `request_command` pauses for separate human approval.
+- `src/agent.rs`: chat providers — local Ollama (UTF-8-safe NDJSON stream framing, `/api/tags` model discovery into size-labeled `LocalModel` entries) and hosted OpenAI-compatible API (SSE accumulation with fragmented tool-call assembly, provider-specific tool-call/tool-message wire shapes, env-resolved bearer key via `resolve_api_key`, never persisted). Both feed the same generation-scoped agent loop with cancellation and the step limit. `get_diagnostics` reads the shared LSP snapshot without holding its lock during unrelated file tools. `request_command` pauses for separate human approval regardless of provider.
 - `src/completion.rs`: dedicated FIM completion service with bounded local context, generation-scoped events, sanitized/capped suggestions, and Ollama chat transport. Suggestions are opt-in and bound to path/revision/cursor before rendering or acceptance.
 - `src/retrieval.rs`: local incremental hybrid retrieval with declaration-aware chunks, SHA-256 change detection, Ollama embeddings, owner-only persisted vectors, exact-token boosting, and ranked citations.
 - `src/setup.rs`: first-run prerequisite checks (Ollama tags + `rust-analyzer --version` with timeout), streaming model pulls with progress/cancellation, and fixed-argv rustup install with streamed output.
@@ -169,9 +169,11 @@ The remaining implementation order is:
 
 Completed: bracket-pair cursor highlighting (`document::matching_bracket`, naive `(){}[]` scan), 2 MiB editable read cap with read-only binary/large previews (`Document.read_only` save guards), and a data-driven ghost-text recommendation in Settings (volume + acceptance thresholds; opt-in until usage qualifies) (0.23).
 
+Completed: hosted/BYOK provider for the agent loop (OpenAI-compatible streaming, env-only credentials; FIM/embeddings/summary remain local Ollama) (0.24).
+
 The remaining implementation order is:
 
-1. Hosted/BYOK provider option (local stays default).
-2. Minimap, split panes/multi-cursor, multi-server LSP for mixed-language workspaces.
+1. Minimap and split panes/multi-cursor.
+2. Multi-server LSP for mixed-language workspaces (one server per language concurrently).
 
 Two invariants apply throughout: asynchronous results must belong to the current document/task generation, and command approval remains separate from edit approval.

@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-10, Forge 0.23.0)
+## Current state (2026-12-10, Forge 0.24.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -92,6 +92,13 @@ living state files — update them after changes.
   binary/over-limit files open as read-only previews (save-guarded,
   no LSP sync, no TextEdit); ghost recommendation in Settings stays
   opt-in until volume + ≥30% acceptance (real metrics were empty at 0.23).
+- Hosted/BYOK provider (0.24): Agent panel provider switch — Local Ollama
+  (default) vs Hosted API (OpenAI-compatible SSE agent chat; base URL +
+  free-text model; key from `FORGE_API_KEY`/`OPENAI_API_KEY` env at submit
+  time, never persisted). FIM ghost text, embeddings, and Analyzer summary
+  remain Ollama-local. Live hosted test skips gracefully without a key
+  (none present on this machine at 0.24 — accumulator/wire shapes are
+  unit-tested; treat the live path as unverified until run with a key).
 
 ## Validation commands
 
@@ -110,6 +117,9 @@ cargo test --test setup_integration -- --ignored
 cargo test --test terminal_integration -- --ignored
 cargo test --test git_integration -- --ignored
 cargo test --test file_operations_integration -- --ignored
+cargo test --test run_integration -- --ignored
+cargo test --test polyglot_lsp_integration -- --ignored
+cargo test --test hosted_provider_integration -- --ignored
 cargo build --release
 ./scripts/make_app.sh --zip
 ```
@@ -118,9 +128,10 @@ cargo build --release
 
 1. Ghost-text default-on decision once persisted metrics qualify
    (Settings → Ghost Text Metrics shows the live recommendation)
-2. Remaining P1: hosted/BYOK provider (local default), minimap, split
-   panes/multi-cursor, multi-server LSP (mixed-language workspaces),
-   TS 7 support when typescript-language-server grows it
+2. Remaining P1: minimap, split panes/multi-cursor, multi-server LSP
+   (mixed-language workspaces), TS 7 support when
+   typescript-language-server grows it; live-verify hosted provider with
+   a real API key (guarded ignored test exists)
 
 ## Invariants not to break
 
