@@ -1,0 +1,137 @@
+# Forge session handoff
+
+Purpose: start a fresh OpenCode session near zero context and resume exactly here.
+
+## How to resume (paste this into the new session)
+
+```text
+Continue Forge in /Users/mackbook/Documents/Default Project.
+Read docs/SESSION_HANDOFF.md, AGENTS.md, tools/MEMORY.md, docs/RELEASE_READINESS.md,
+and docs/CURSOR_ROI_BLUEPRINT.md first. Verify with `cargo test`, then continue
+with the next P0 item from RELEASE_READINESS / SESSION_HANDOFF.
+```
+
+Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
+`tools/webkit.py`, `tools/authorize.py`) do not exist in this workspace; don't
+wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
+living state files — update them after changes.
+
+## Current state (2026-12-10, Forge 0.20.0)
+
+- Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
+  (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
+- rust-analyzer LSP: incremental sync, definition/hover/completion, bounded
+  auto-restart, Problems panel. Other languages are syntax-only.
+- Agent: Ollama streaming tool loop (list/read/search/retrieval/diagnostics/
+  request_command/propose_edit/propose_batch), mandatory diff review,
+  validate-first batches with best-effort rollback, owner-only checkpoints.
+- Verification: approval-gated `cargo check`/`cargo test` only (no shell, no
+  sandbox claim). User-run integrated PTY terminal now exists separately;
+  the agent still has no shell tool.
+- Git panel (0.16): user-run only (agent has **no** Git tool) — branch/
+  upstream/ahead-behind, changed files, staged/unstaged/untracked diffs,
+  stage/unstage, commit. Fixed argv, literal pathspecs, sanitized env,
+  timeouts/caps, generation-tagged events; read-only ops disable
+  fsmonitor/ext-diff/pager, commit keeps user hooks/signing. No
+  push/pull/branch-switching yet (terminal covers those).
+- Retrieval: local hash-incremental embedding index (`search_codebase`),
+  default embed model `nomic-embed-text`.
+- Ghost text: opt-in FIM spike with metrics; off by default.
+- Analyzer Wizard: deterministic scan + persisted reports + citation-validated
+  model summary + Rust-conversion planner.
+- Setup: Ollama model dropdowns from `/api/tags` with serving-status note;
+  first-run Setup wizard with model pulls and rust-analyzer install;
+  `scripts/make_app.sh` builds a signed `.app` + zip.
+- Session persistence: workspace/tabs/active/model/host/panels/terminal height.
+- File operations + external-change safety (0.17): explorer New File/Folder,
+  Rename, Delete (confirm, permanent, empty-folders-only, dirty-buffer
+  refusal, open tabs/LSP follow renames); hash-checked saves (`save_checked`
+  vs `disk_hash`) with Reload/Save As/Overwrite/Keep Editing conflict dialog
+  showing a diff; debounced owner-only autosave drafts with explicit
+  Restore/Discard recovery on next launch (never auto-applied; explicit
+  Discard & Quit deletes drafts).
+- Find/replace + go-to-line (0.18): Cmd-F/H/G bars in the editor (`src/find.rs`
+  core, UI in `app.rs::show_find_bar`), Unicode-safe literal matching with
+  all-match highlighting + selected-match jumps (`pending_selection`),
+  Replace/Replace All as recorded buffer edits, Esc refocuses the editor.
+  No regex.
+- Launch/restore fix (0.18.1): bare launches never open the filesystem root
+  (Finder/.app cwd is `/`; walking `/` panicked in the `ignore` crate and
+  showed a wrong/empty explorer). Fallback is now $HOME, explicit `/` is
+  refused with a clear error, a saved `/` session is ignored, and the
+  resolved workspace persists on the first frame so bare relaunches restore
+  it via `session.json`. Launch explicitly for certainty:
+  `./target/release/forge . src/main.rs`.
+- Workspace trust gate (0.19): unknown workspaces open restricted — no
+  rust-analyzer start (restart-proof), no `search_codebase` indexing
+  (fail-closed `Workspace.indexing_allowed`) — until the user trusts the
+  canonical path via the prompt or Setup → Workspace Trust (persisted
+  owner-only `trust.json`, revocable; revoke stops LSP + clears diagnostics).
+  This workspace itself is untrusted on a fresh data dir: first launch shows
+  the prompt and a status-bar Restricted indicator.
+- Run configurations (0.20): Run panel with per-workspace saved
+  program/args/env/cwd (`src/run.rs`, app-data only — never repo-defined),
+  Cargo/Python/Node presets, direct PTY exec (no shell) with sanitized env +
+  overrides, streamed output + exit codes, trust-gated. Agent verification
+  (approval-gated cargo check/test) is unchanged and separate.
+
+## Validation commands
+
+```bash
+cargo test
+cargo test --test command_integration -- --ignored
+cargo test --test agent_verification -- --ignored
+cargo test --test lsp_integration -- --ignored
+cargo test --test agent_diagnostics -- --ignored
+cargo test --test agent_batch -- --ignored
+cargo test --test completion_integration -- --ignored
+cargo test --test retrieval_integration -- --ignored
+cargo test --test analyzer_integration -- --ignored
+cargo test --test model_catalog -- --ignored
+cargo test --test setup_integration -- --ignored
+cargo test --test terminal_integration -- --ignored
+cargo test --test git_integration -- --ignored
+cargo test --test file_operations_integration -- --ignored
+cargo build --release
+./scripts/make_app.sh --zip
+```
+
+## Next P0 items (in order, from RELEASE_READINESS.md)
+
+1. Polyglot LSP (Pyright/TypeScript servers) or explicit Rust-first position
+2. Ghost-text default-on decision from metrics
+
+## Invariants not to break
+
+- Model tools stage data only; humans approve writes and commands separately.
+- Batch acceptance validates disk **and** open buffers; rollback is best-effort.
+- Async results are generation/revision/request-bound; never apply stale ones.
+- Analyzer never reads secret-looking file contents; model summaries cite
+  finding IDs and unverified citations are stripped.
+- Checkpoints/reports are owner-only (`0700`/`0600`) and symlink-checked.
+- Cargo execution is approval + containment, **not** a sandbox.
+- Untrusted workspaces never start LSP or semantic indexing (fail-closed);
+  trust is explicit, per canonical path, persisted, and revocable — restart
+  paths must not bypass `LspHandle::set_trusted` / `indexing_allowed`.
+- egui 0.38 APIs differ from older examples: `App::logic` + `App::ui`,
+  `egui::Panel` with root `Ui`, `TextEditState` under
+  `egui::widgets::text_edit`. Prefer reading the vendored sources in
+  `~/.cargo/registry/src/.../egui-0.38.0` over memory.
+
+## Key files
+
+| Area | Files |
+|---|---|
+| App/UI | `src/app.rs`, `src/main.rs` |
+| Editor | `src/document.rs`, `src/text_position.rs` |
+| LSP | `src/lsp/mod.rs`, `src/lsp/protocol.rs`, `src/diagnostics.rs` |
+| Agent | `src/agent.rs`, `src/task.rs`, `src/workspace.rs` |
+| Safety | `src/batch.rs`, `src/checkpoint.rs`, `src/command.rs` |
+| AI extras | `src/completion.rs`, `src/retrieval.rs`, `src/analyzer.rs`, `src/setup.rs` |
+| Terminal | `src/terminal.rs` |
+| Git panel | `src/git.rs` (UI in `src/app.rs::show_git`) |
+| File ops / drafts | `src/workspace.rs` ops, `src/document.rs` hash-checked save, `src/drafts.rs` (UI in `src/app.rs` explorer/conflict/recovery windows) |
+| Find / goto | `src/find.rs` (UI in `src/app.rs::show_find_bar`) |
+| Trust | `src/trust.rs`; gates in `src/lsp/mod.rs` (`set_trusted`) and `src/workspace.rs` (`indexing_allowed`); UI in `src/app.rs` prompt/Setup/status bar |
+| Run configs | `src/run.rs` (UI in `src/app.rs::show_run`) |
+| Docs | `docs/CURSOR_ROI_BLUEPRINT.md`, `docs/RELEASE_READINESS.md`, `docs/ARCHITECTURE.md`, `docs/ANALYZER_WIZARD.md`, `docs/RUST_CONVERSION.md` |

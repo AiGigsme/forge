@@ -1,0 +1,7 @@
+target/
+dist/
+.DS_Store
+*.tmp
+# Sibling standalone projects that live in this folder; not part of Forge.
+/polybot/
+/filemap/
