@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-10, Forge 0.26.0)
+## Current state (2026-12-10, Forge 0.27.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -108,6 +108,10 @@ living state files — update them after changes.
   into one dirty/LSP flow), toggled from editor header or Settings and
   persisted. Multi-cursor: not possible on egui `TextEdit` (single
   cursor) — needs a custom editor widget; do not claim it.
+- Panel toggles (0.27): Explorer/Agent panels hide via toolbar toggles,
+  ⌘B / ⌘⇧B, or palette; visibility persisted. Ghost text remains OFF
+  by default (user decision 2026-12-11; metrics stay empty until enabled).
+- GitHub repo made public 2026-12-11 (was private since 0.20.0).
 
 ## Validation commands
 

@@ -103,6 +103,7 @@ The editor supports tabs, normal text selection/editing shortcuts, undo/redo thr
 - UTF-8 text files up to 2 MiB editable (binary/larger files: read-only preview)
 - Minimap with viewport indicator (Settings toggle, persisted)
 - Split editor: two panes on the active file (header Split button or Settings), independent cursors/scroll per pane, one shared buffer/dirty/LSP flow; the primary pane keeps gutter, minimap, and ghost text. (Multi-cursor is not supported — egui's `TextEdit` is single-cursor.)
+- Collapsible panels: toolbar Explorer/Agent toggles (or ⌘B / ⌘⇧B, or the palette) hide the left/right panels for a full-width editor; visibility persists in the session. Ghost text is off by default and stays off unless enabled in the Agent panel.
 - Streaming Ollama chat over NDJSON on a two-thread Tokio runtime
 - Local model discovery via Ollama `/api/tags`: agent and ghost-text model dropdowns populated from installed models with size/parameter/quantization labels, a serving-status note (provider, host, model count, or unreachable reason), manual refresh, and automatic refresh after host edits
 - First-run Setup wizard: Ollama/rust-analyzer detection with plain-language fixes, in-app model pulls with progress/cancel (recommended models annotated), rust-analyzer install button, and auto-open when prerequisites are missing

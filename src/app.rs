@@ -87,6 +87,8 @@ enum PaletteAction {
     GotoLine,
     OpenRunPanel,
     OpenSettings,
+    ToggleExplorer,
+    ToggleAgentPanel,
 }
 
 enum ChatEntry {
@@ -394,6 +396,8 @@ pub struct ForgeApp {
     minimap_enabled: bool,
     minimap_cache: Option<(PathBuf, u64, Vec<(u16, Color32)>)>,
     split_editor: bool,
+    show_file_panel: bool,
+    show_agent_panel: bool,
     theme_setting: String,
     theme_is_dark: bool,
     persisted_ghost: GhostSnapshot,
@@ -433,6 +437,14 @@ impl ForgeApp {
             .as_ref()
             .and_then(|settings| settings.split_editor)
             .unwrap_or(false);
+        let show_file_panel = session_settings
+            .as_ref()
+            .and_then(|settings| settings.show_file_panel)
+            .unwrap_or(true);
+        let show_agent_panel = session_settings
+            .as_ref()
+            .and_then(|settings| settings.show_agent_panel)
+            .unwrap_or(true);
         let theme_setting = session_settings
             .as_ref()
             .and_then(|settings| settings.theme.clone())
@@ -690,6 +702,8 @@ impl ForgeApp {
             minimap_enabled,
             minimap_cache: None,
             split_editor,
+            show_file_panel,
+            show_agent_panel,
             theme_setting,
             theme_is_dark,
             persisted_ghost,
@@ -750,6 +764,8 @@ impl ForgeApp {
             word_wrap: Some(self.word_wrap),
             minimap_enabled: Some(self.minimap_enabled),
             split_editor: Some(self.split_editor),
+            show_file_panel: Some(self.show_file_panel),
+            show_agent_panel: Some(self.show_agent_panel),
             theme: Some(self.theme_setting.clone()),
             ghost_metrics: Some(GhostMetrics {
                 requests: self.ghost_requests,
@@ -1674,6 +1690,14 @@ impl ForgeApp {
             }
             PaletteAction::OpenSettings => {
                 self.center_mode = CenterMode::Settings;
+            }
+            PaletteAction::ToggleExplorer => {
+                self.show_file_panel = !self.show_file_panel;
+                self.mark_session_dirty();
+            }
+            PaletteAction::ToggleAgentPanel => {
+                self.show_agent_panel = !self.show_agent_panel;
+                self.mark_session_dirty();
             }
             PaletteAction::StopTask => {
                 self.agent.stop();
@@ -3079,6 +3103,22 @@ impl ForgeApp {
                 if ui.button("Terminal  ⌘`").clicked() {
                     self.terminal_open = !self.terminal_open;
                 }
+                if ui
+                    .selectable_label(self.show_file_panel, "Explorer")
+                    .on_hover_text("Toggle explorer panel (⌘B)")
+                    .clicked()
+                {
+                    self.show_file_panel = !self.show_file_panel;
+                    self.mark_session_dirty();
+                }
+                if ui
+                    .selectable_label(self.show_agent_panel, "Agent")
+                    .on_hover_text("Toggle agent panel (⌘⇧B)")
+                    .clicked()
+                {
+                    self.show_agent_panel = !self.show_agent_panel;
+                    self.mark_session_dirty();
+                }
                 let problem_count = read_store(&self.diagnostics).problem_count();
                 if ui
                     .button(format!("Problems ({problem_count})"))
@@ -3100,6 +3140,9 @@ impl ForgeApp {
     }
 
     fn show_file_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_file_panel {
+            return;
+        }
         let mut clicked: Option<PathBuf> = None;
         let mut action: Option<ExplorerAction> = None;
         // Inline-input state is edited on clones inside the panel closure
@@ -5978,6 +6021,7 @@ impl ForgeApp {
             ("Replace in file", "⌘H"),
             ("Go to line", "⌘G"),
             ("Toggle terminal", "⌘`"),
+            ("Toggle explorer / agent panels", "⌘B / ⌘⇧B"),
             ("Send agent prompt", "⌘↵"),
             ("Go to definition (language server)", "F12"),
             ("Request completion", "Ctrl-Space"),
@@ -6334,6 +6378,8 @@ impl ForgeApp {
             ("Go to Line", PaletteAction::GotoLine),
             ("Open Run Panel", PaletteAction::OpenRunPanel),
             ("Open Settings", PaletteAction::OpenSettings),
+            ("Toggle Explorer Panel", PaletteAction::ToggleExplorer),
+            ("Toggle Agent Panel", PaletteAction::ToggleAgentPanel),
         ];
         let mut selected = None;
         let mut submit = false;
@@ -6608,6 +6654,9 @@ impl ForgeApp {
     }
 
     fn show_agent_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_agent_panel {
+            return;
+        }
         let context = ui.ctx().clone();
         let mut send = false;
         let mut provider_choice: Option<ProviderKind> = None;
@@ -6939,6 +6988,21 @@ impl eframe::App for ForgeApp {
             input.modifiers.command && input.key_pressed(egui::Key::Backtick)
         }) {
             self.terminal_open = !self.terminal_open;
+        }
+        if context.input(|input| {
+            input.modifiers.command
+                && input.modifiers.shift
+                && input.key_pressed(egui::Key::B)
+        }) {
+            self.show_agent_panel = !self.show_agent_panel;
+            self.mark_session_dirty();
+        } else if context.input(|input| {
+            input.modifiers.command
+                && !input.modifiers.shift
+                && input.key_pressed(egui::Key::B)
+        }) {
+            self.show_file_panel = !self.show_file_panel;
+            self.mark_session_dirty();
         }
         if context.input(|input| input.modifiers.alt && input.key_pressed(egui::Key::ArrowLeft)) {
             self.navigate_history(false);

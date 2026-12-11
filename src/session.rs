@@ -63,6 +63,12 @@ pub struct SessionSettings {
     /// Split editor (second pane on the active document; default off).
     #[serde(default)]
     pub split_editor: Option<bool>,
+    /// Explorer (left) panel visibility (default on when unset).
+    #[serde(default)]
+    pub show_file_panel: Option<bool>,
+    /// Agent (right) panel visibility (default on when unset).
+    #[serde(default)]
+    pub show_agent_panel: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -91,6 +97,8 @@ impl Default for SessionSettings {
             provider: None,
             minimap_enabled: None,
             split_editor: None,
+            show_file_panel: None,
+            show_agent_panel: None,
         }
     }
 }
@@ -190,6 +198,8 @@ mod tests {
             provider: Some("openai".to_owned()),
             minimap_enabled: Some(false),
             split_editor: Some(true),
+            show_file_panel: Some(false),
+            show_agent_panel: Some(true),
         };
         settings.save_to(&path).unwrap();
         let loaded = SessionSettings::load_from(&path).unwrap();
@@ -212,6 +222,8 @@ mod tests {
         assert_eq!(loaded.provider.as_deref(), Some("openai"));
         assert_eq!(loaded.minimap_enabled, Some(false));
         assert_eq!(loaded.split_editor, Some(true));
+        assert_eq!(loaded.show_file_panel, Some(false));
+        assert_eq!(loaded.show_agent_panel, Some(true));
     }
 
     #[test]
