@@ -43,6 +43,9 @@ living state files — update them after changes.
   first-run Setup wizard with model pulls and rust-analyzer install;
   `scripts/make_app.sh` builds a signed `.app` + zip.
 - Session persistence: workspace/tabs/active/model/host/panels/terminal height.
+- GitHub: connected 2026-12-10 — private repo `github.com/AiGigsme/forge`
+  (branch `main`). Sibling `filemap/` (own repo `AiGigsme/filemap`) and
+  `polybot/` in this folder are gitignored, as are `target/` and `dist/`.
 - File operations + external-change safety (0.17): explorer New File/Folder,
   Rename, Delete (confirm, permanent, empty-folders-only, dirty-buffer
   refusal, open tabs/LSP follow renames); hash-checked saves (`save_checked`
