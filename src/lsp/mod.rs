@@ -126,21 +126,30 @@ pub enum LspServerKind {
 
 impl LspServerKind {
     pub fn detect(root: &Path) -> Option<Self> {
+        Self::detect_all(root).into_iter().next()
+    }
+
+    /// All servers applicable to this workspace, in priority order
+    /// (multi-server since 0.25: mixed-language workspaces run each
+    /// detected server concurrently, routed by file extension).
+    pub fn detect_all(root: &Path) -> Vec<Self> {
         let has = |name: &str| root.join(name).is_file();
+        let mut kinds = Vec::new();
         if has("Cargo.toml") {
-            Some(Self::RustAnalyzer)
-        } else if has("pyproject.toml")
+            kinds.push(Self::RustAnalyzer);
+        }
+        if has("pyproject.toml")
             || has("setup.py")
             || has("setup.cfg")
             || has("requirements.txt")
             || has("Pipfile")
         {
-            Some(Self::Pyright)
-        } else if has("package.json") || has("tsconfig.json") || has("jsconfig.json") {
-            Some(Self::TypeScript)
-        } else {
-            None
+            kinds.push(Self::Pyright);
         }
+        if has("package.json") || has("tsconfig.json") || has("jsconfig.json") {
+            kinds.push(Self::TypeScript);
+        }
+        kinds
     }
 
     pub fn label(self) -> &'static str {
@@ -184,19 +193,26 @@ impl LspServerKind {
     }
 }
 
+struct ServerSlot {
+    kind: LspServerKind,
+    runtime: Runtime,
+    commands: UnboundedSender<LspCommand>,
+}
+
 pub struct LspHandle {
     root: PathBuf,
     diagnostics: SharedDiagnostics,
     context: Context,
-    runtime: Option<Runtime>,
-    commands: Option<UnboundedSender<LspCommand>>,
+    /// One slot per running server (multi-server since 0.25). All slots
+    /// share a single diagnostics epoch (bumped once per `start` batch),
+    /// so stale-event invalidation works at handle granularity.
+    slots: Vec<ServerSlot>,
+    event_sender: Sender<LspEvent>,
     events: Receiver<LspEvent>,
     /// Workspace trust gate (Forge 0.19): while false, no language-server
     /// process is ever started — starting one can execute build scripts
     /// and proc macros from an untrusted workspace.
     trusted: bool,
-    /// Server selected for the current root (set while running).
-    server: Option<LspServerKind>,
 }
 
 impl LspHandle {
@@ -210,16 +226,15 @@ impl LspHandle {
         context: Context,
         trusted: bool,
     ) -> Self {
-        let (_sender, events) = std::sync::mpsc::channel();
+        let (event_sender, events) = std::sync::mpsc::channel();
         let mut handle = Self {
             root,
             diagnostics,
             context,
-            runtime: None,
-            commands: None,
+            slots: Vec::new(),
+            event_sender,
             events,
             trusted,
-            server: None,
         };
         if handle.trusted {
             handle.start();
@@ -227,18 +242,44 @@ impl LspHandle {
         handle
     }
 
+    /// Highest-priority running server (compat helper for single-server
+    /// callers/tests).
     pub fn server_kind(&self) -> Option<LspServerKind> {
-        self.server
+        self.slots.first().map(|slot| slot.kind)
     }
 
-    pub fn server_label(&self) -> &'static str {
-        self.server.map_or("language server", LspServerKind::label)
+    /// All running servers, in detection priority order.
+    pub fn server_kinds(&self) -> Vec<LspServerKind> {
+        self.slots.iter().map(|slot| slot.kind).collect()
     }
 
-    /// Whether the running server handles this path (drives document sync
+    pub fn server_label(&self) -> String {
+        if self.slots.is_empty() {
+            "language server".to_owned()
+        } else {
+            self.slots
+                .iter()
+                .map(|slot| slot.kind.label())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        }
+    }
+
+    /// Whether any running server handles this path (drives document sync
     /// routing and the editor's semantic-action buttons).
     pub fn serves_path(&self, path: &Path) -> bool {
-        self.server.is_some_and(|kind| kind.serves_path(path))
+        self.slots
+            .iter()
+            .any(|slot| slot.kind.serves_path(path))
+    }
+
+    /// Negotiated encoding for the server serving `path` (recorded per
+    /// file by its actor at open/change time; falls back to the store's
+    /// first-file encoding for not-yet-open files).
+    pub fn position_encoding_for(&self, path: &Path) -> PositionEncodingKind {
+        read_store(&self.diagnostics)
+            .encoding_for(path)
+            .unwrap_or_else(|| self.position_encoding())
     }
 
     pub fn is_trusted(&self) -> bool {
@@ -246,7 +287,7 @@ impl LspHandle {
     }
 
     pub fn is_running(&self) -> bool {
-        self.runtime.is_some()
+        !self.slots.is_empty()
     }
 
     /// Apply a trust change. Revoking stops the server immediately;
@@ -256,7 +297,7 @@ impl LspHandle {
     pub fn set_trusted(&mut self, trusted: bool, autostart: bool) {
         self.trusted = trusted;
         if trusted {
-            if autostart && self.runtime.is_none() {
+            if autostart && self.slots.is_empty() {
                 self.start();
             }
         } else {
@@ -269,43 +310,56 @@ impl LspHandle {
     }
 
     pub fn start(&mut self) {
-        if self.runtime.is_some() || !self.trusted {
+        if !self.slots.is_empty() || !self.trusted {
             return;
         }
-        let Some(kind) = LspServerKind::detect(&self.root) else {
-            self.server = None;
+        let kinds = LspServerKind::detect_all(&self.root);
+        if kinds.is_empty() {
             return;
-        };
-        self.server = Some(kind);
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("forge-lsp")
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                self.set_status(LspStatus::Failed(error.to_string()));
-                return;
-            }
-        };
-        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        }
         let epoch = write_store(&self.diagnostics).begin_session();
-        self.events = event_receiver;
-        self.commands = Some(command_sender);
-        self.runtime = Some(runtime);
-        self.runtime.as_ref().expect("runtime was just assigned").spawn(
-            run_lsp(
+        let mut failure: Option<String> = None;
+        for kind in kinds {
+            if kind == LspServerKind::TypeScript && typescript_tsserver_missing(&self.root) {
+                failure = Some(format!(
+                    "{} cannot start: this workspace's typescript has no lib/tsserver.js (TypeScript 7 dropped it) — use typescript@5 in the workspace",
+                    kind.label()
+                ));
+                continue;
+            }
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name(format!("forge-lsp-{}", kind.label()))
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    continue;
+                }
+            };
+            let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+            runtime.spawn(run_lsp(
                 epoch,
                 kind,
                 self.root.clone(),
                 command_receiver,
-                event_sender,
+                self.event_sender.clone(),
                 self.context.clone(),
                 self.diagnostics.clone(),
-            ),
-        );
+            ));
+            self.slots.push(ServerSlot {
+                kind,
+                runtime,
+                commands: command_sender,
+            });
+        }
+        if self.slots.is_empty() {
+            if let Some(message) = failure {
+                self.set_status(LspStatus::Failed(message));
+            }
+        }
     }
 
     pub fn restart(&mut self) {
@@ -336,9 +390,11 @@ impl LspHandle {
         if !self.serves(&path) {
             return;
         }
-        let encoding = self.position_encoding();
-        write_store(&self.diagnostics).note_document(path.clone(), version, encoding);
-        self.send(LspCommand::Open { path, version, text });
+        // The serving actor records the document with its own negotiated
+        // encoding (multi-server: encodings differ per server).
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Open { path, version, text });
+        }
     }
 
     pub fn change_document(
@@ -351,14 +407,14 @@ impl LspHandle {
         if !self.serves(&path) {
             return;
         }
-        let encoding = self.position_encoding();
-        write_store(&self.diagnostics).note_document(path.clone(), version, encoding);
-        self.send(LspCommand::Change {
-            path,
-            version,
-            text,
-            edits,
-        });
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Change {
+                path,
+                version,
+                text,
+                edits,
+            });
+        }
     }
 
     pub fn save_document(
@@ -371,12 +427,14 @@ impl LspHandle {
         if !self.serves(&path) {
             return;
         }
-        self.send(LspCommand::Save {
-            path,
-            version,
-            text,
-            edits,
-        });
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Save {
+                path,
+                version,
+                text,
+                edits,
+            });
+        }
     }
 
     pub fn close_document(&self, path: PathBuf) {
@@ -384,7 +442,9 @@ impl LspHandle {
             return;
         }
         write_store(&self.diagnostics).close_document(&path);
-        self.send(LspCommand::Close { path });
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Close { path });
+        }
     }
 
     pub fn request_definition(
@@ -394,13 +454,15 @@ impl LspHandle {
         revision: u64,
         position: Position,
     ) {
-        self.send(LspCommand::Semantic {
-            request_id,
-            kind: SemanticKind::Definition,
-            path,
-            revision,
-            position,
-        });
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Semantic {
+                request_id,
+                kind: SemanticKind::Definition,
+                path,
+                revision,
+                position,
+            });
+        }
     }
 
     pub fn request_hover(
@@ -410,13 +472,15 @@ impl LspHandle {
         revision: u64,
         position: Position,
     ) {
-        self.send(LspCommand::Semantic {
-            request_id,
-            kind: SemanticKind::Hover,
-            path,
-            revision,
-            position,
-        });
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Semantic {
+                request_id,
+                kind: SemanticKind::Hover,
+                path,
+                revision,
+                position,
+            });
+        }
     }
 
     pub fn request_completion(
@@ -426,30 +490,30 @@ impl LspHandle {
         revision: u64,
         position: Position,
     ) {
-        self.send(LspCommand::Semantic {
-            request_id,
-            kind: SemanticKind::Completion,
-            path,
-            revision,
-            position,
-        });
+        if let Some(sender) = self.sender_for_path(&path) {
+            let _ = sender.send(LspCommand::Semantic {
+                request_id,
+                kind: SemanticKind::Completion,
+                path,
+                revision,
+                position,
+            });
+        }
     }
 
     pub fn stop(&mut self) {
-        if let Some(commands) = self.commands.take() {
-            let _ = commands.send(LspCommand::Shutdown);
+        for slot in self.slots.drain(..) {
+            let _ = slot.commands.send(LspCommand::Shutdown);
+            slot.runtime.shutdown_background();
         }
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-        self.server = None;
         self.set_status(LspStatus::Stopped);
     }
 
-    fn send(&self, command: LspCommand) {
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
-        }
+    fn sender_for_path(&self, path: &Path) -> Option<UnboundedSender<LspCommand>> {
+        self.slots
+            .iter()
+            .find(|slot| slot.kind.serves_path(path))
+            .map(|slot| slot.commands.clone())
     }
 
     fn set_status(&self, status: LspStatus) {
@@ -607,6 +671,15 @@ async fn run_lsp_inner(
         bail!("{label} connection closed unexpectedly");
     }
     Ok(())
+}
+
+/// True when the workspace has a local `typescript` install without
+/// `lib/tsserver.js` (TypeScript 7 dropped it; typescript-language-server
+/// cannot initialize against it). Absent local install is fine — the
+/// server may find a global one.
+fn typescript_tsserver_missing(root: &Path) -> bool {
+    let package = root.join("node_modules/typescript");
+    package.is_dir() && !package.join("lib/tsserver.js").exists()
 }
 
 fn spawn_server(kind: LspServerKind, root: &Path) -> Result<Child> {
@@ -832,6 +905,11 @@ impl Actor {
                 let Ok(url) = file_url(&path) else {
                     return true;
                 };
+                write_store(&self.diagnostics).note_document(
+                    path.clone(),
+                    version,
+                    self.encoding.clone(),
+                );
                 self.open_documents.insert(url.clone());
                 self.send(json!({
                     "jsonrpc":"2.0",
@@ -848,6 +926,11 @@ impl Actor {
                 let Ok(url) = file_url(&path) else {
                     return true;
                 };
+                write_store(&self.diagnostics).note_document(
+                    path.clone(),
+                    version,
+                    self.encoding.clone(),
+                );
                 if self.open_documents.contains(&url) {
                     // Edits recorded against successive buffer states are
                     // appended so one debounced notification replays the
@@ -1338,6 +1421,36 @@ mod tests {
             LspServerKind::detect(root),
             Some(LspServerKind::RustAnalyzer)
         );
+    }
+
+    #[test]
+    fn detect_all_returns_every_applicable_server_in_priority_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("requirements.txt"), "requests\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        assert_eq!(
+            LspServerKind::detect_all(root),
+            vec![
+                LspServerKind::RustAnalyzer,
+                LspServerKind::Pyright,
+                LspServerKind::TypeScript,
+            ]
+        );
+        assert_eq!(LspServerKind::detect(root), Some(LspServerKind::RustAnalyzer));
+    }
+
+    #[test]
+    fn typescript_tsserver_missing_detects_ts7_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        assert!(!typescript_tsserver_missing(root));
+        let lib = root.join("node_modules/typescript/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        assert!(typescript_tsserver_missing(root));
+        std::fs::write(lib.join("tsserver.js"), "").unwrap();
+        assert!(!typescript_tsserver_missing(root));
     }
 
     #[test]

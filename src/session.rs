@@ -57,6 +57,9 @@ pub struct SessionSettings {
     /// stored here — they come from the environment at submit time.
     #[serde(default)]
     pub provider: Option<String>,
+    /// Editor minimap visibility (default on when unset).
+    #[serde(default)]
+    pub minimap_enabled: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -83,6 +86,7 @@ impl Default for SessionSettings {
             theme: None,
             ghost_metrics: None,
             provider: None,
+            minimap_enabled: None,
         }
     }
 }
@@ -180,6 +184,7 @@ mod tests {
                 last_latency_ms: Some(320),
             }),
             provider: Some("openai".to_owned()),
+            minimap_enabled: Some(false),
         };
         settings.save_to(&path).unwrap();
         let loaded = SessionSettings::load_from(&path).unwrap();
@@ -200,6 +205,7 @@ mod tests {
         );
         assert_eq!(ghost.last_latency_ms, Some(320));
         assert_eq!(loaded.provider.as_deref(), Some("openai"));
+        assert_eq!(loaded.minimap_enabled, Some(false));
     }
 
     #[test]

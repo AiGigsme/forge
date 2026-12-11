@@ -367,6 +367,8 @@ pub struct ForgeApp {
     run_rows: u16,
     editor_font_size: f32,
     word_wrap: bool,
+    minimap_enabled: bool,
+    minimap_cache: Option<(PathBuf, u64, Vec<(u16, Color32)>)>,
     theme_setting: String,
     theme_is_dark: bool,
     persisted_ghost: GhostSnapshot,
@@ -397,6 +399,10 @@ impl ForgeApp {
         let word_wrap = session_settings
             .as_ref()
             .and_then(|settings| settings.word_wrap)
+            .unwrap_or(true);
+        let minimap_enabled = session_settings
+            .as_ref()
+            .and_then(|settings| settings.minimap_enabled)
             .unwrap_or(true);
         let theme_setting = session_settings
             .as_ref()
@@ -652,6 +658,8 @@ impl ForgeApp {
             run_rows: 24,
             editor_font_size,
             word_wrap,
+            minimap_enabled,
+            minimap_cache: None,
             theme_setting,
             theme_is_dark,
             persisted_ghost,
@@ -710,6 +718,7 @@ impl ForgeApp {
             terminal_height: Some(self.terminal_height),
             editor_font_size: Some(self.editor_font_size),
             word_wrap: Some(self.word_wrap),
+            minimap_enabled: Some(self.minimap_enabled),
             theme: Some(self.theme_setting.clone()),
             ghost_metrics: Some(GhostMetrics {
                 requests: self.ghost_requests,
@@ -1927,7 +1936,7 @@ impl ForgeApp {
         let position = char_to_position(
             document.buffer.rope(),
             cursor.char_index,
-            &self.lsp.position_encoding(),
+            &self.lsp.position_encoding_for(&cursor.path),
         );
         Some((cursor.path.clone(), cursor.revision, position))
     }
@@ -1968,7 +1977,7 @@ impl ForgeApp {
                 path: path.clone(),
                 revision,
                 char_index: cursor.char_index,
-                encoding: self.lsp.position_encoding(),
+                encoding: self.lsp.position_encoding_for(&path),
             });
             self.completion_items.clear();
             self.completion_open = false;
@@ -4280,6 +4289,8 @@ impl ForgeApp {
                 }
             }
         }
+        let mut first_visible_line: Option<usize> = None;
+        let mut last_visible_line = 0usize;
         if let Some(galley) = output_galley.as_ref() {
             let painter = ui.painter_at(editor_frame_rect);
             let visible = ui.clip_rect();
@@ -4290,6 +4301,12 @@ impl ForgeApp {
                     output_galley_pos + row.rect().min.to_vec2(),
                     row.rect().size(),
                 );
+                if screen_rect.intersects(visible) {
+                    if first_visible_line.is_none() {
+                        first_visible_line = Some(line_number);
+                    }
+                    last_visible_line = line_number;
+                }
                 if first_in_line && screen_rect.intersects(visible) {
                     painter.text(
                         egui::pos2(editor_frame_rect.left() + 46.0, screen_rect.center().y),
@@ -4304,6 +4321,88 @@ impl ForgeApp {
                     first_in_line = true;
                 } else {
                     first_in_line = false;
+                }
+            }
+        }
+
+        // Minimap (0.25): whole-document line strip with syntax-sampled
+        // colors and a viewport indicator. Cached per revision.
+        if self.minimap_enabled && !document.read_only() {
+            let revision = document.buffer.revision();
+            let cache_stale = !matches!(
+                &self.minimap_cache,
+                Some((path, cached_revision, _))
+                    if *path == document.path && *cached_revision == revision
+            );
+            if cache_stale {
+                let lines = build_minimap_lines(document.buffer.text(), document.layout());
+                self.minimap_cache = Some((document.path.clone(), revision, lines));
+            }
+            if let Some((_, _, lines)) = &self.minimap_cache {
+                if !lines.is_empty() && editor_frame_rect.width() > 240.0 {
+                    let strip = egui::Rect::from_min_max(
+                        egui::pos2(
+                            editor_frame_rect.right() - 78.0,
+                            editor_frame_rect.top() + 6.0,
+                        ),
+                        egui::pos2(
+                            editor_frame_rect.right() - 6.0,
+                            editor_frame_rect.bottom() - 6.0,
+                        ),
+                    );
+                    let painter = ui.painter_at(strip);
+                    painter.rect_filled(
+                        strip,
+                        4.0,
+                        Color32::from_rgba_unmultiplied(28, 32, 42, 165),
+                    );
+                    let total = lines.len() as f32;
+                    let max_len = lines
+                        .iter()
+                        .map(|(len, _)| *len)
+                        .max()
+                        .unwrap_or(1)
+                        .max(1) as f32;
+                    let stride = (lines.len() / 800).max(1);
+                    let line_h = (strip.height() / total).max(1.0);
+                    for (index, (len, color)) in lines.iter().enumerate() {
+                        if index % stride != 0 {
+                            continue;
+                        }
+                        let width = (*len as f32 / max_len) * (strip.width() - 6.0);
+                        if width <= 0.8 {
+                            continue;
+                        }
+                        let y = strip.top() + (index as f32 / total) * strip.height();
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(strip.left() + 3.0, y),
+                                egui::vec2(width, (line_h * 0.7).max(0.6)),
+                            ),
+                            0.5,
+                            *color,
+                        );
+                    }
+                    if let Some(first) = first_visible_line {
+                        if last_visible_line >= first {
+                            let y0 =
+                                strip.top() + ((first - 1) as f32 / total) * strip.height();
+                            let y1 = (strip.top()
+                                + (last_visible_line as f32 / total) * strip.height())
+                            .max(y0 + 6.0)
+                            .min(strip.bottom());
+                            let viewport = egui::Rect::from_min_max(
+                                egui::pos2(strip.left(), y0),
+                                egui::pos2(strip.right(), y1),
+                            );
+                            painter.rect_stroke(
+                                viewport,
+                                3.0,
+                                egui::Stroke::new(1.0, Color32::from_rgb(170, 190, 230)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -5832,6 +5931,9 @@ impl ForgeApp {
         if ui.checkbox(&mut self.word_wrap, "Word wrap").changed() {
             self.mark_session_dirty();
         }
+        if ui.checkbox(&mut self.minimap_enabled, "Minimap").changed() {
+            self.mark_session_dirty();
+        }
         ui.add_space(4.0);
 
         ui.heading("Appearance");
@@ -6870,6 +6972,36 @@ fn ghost_recommendation(shown: u64, accepted: u64) -> &'static str {
     }
 }
 
+/// Per-line minimap model: (char length, sampled syntax color at the
+/// first non-whitespace char). Pure and cached per document revision.
+fn build_minimap_lines(text: &str, layout: &egui::text::LayoutJob) -> Vec<(u16, Color32)> {
+    let sections = &layout.sections;
+    let mut section_idx = 0usize;
+    let mut byte_offset = 0usize;
+    let mut lines = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let first_non_ws = line
+            .char_indices()
+            .find(|(_, c)| *c != ' ' && *c != '\t')
+            .map(|(byte, _)| byte)
+            .unwrap_or(0);
+        let sample = byte_offset + first_non_ws;
+        while section_idx + 1 < sections.len()
+            && sections[section_idx + 1].byte_range.start.0 <= sample
+        {
+            section_idx += 1;
+        }
+        let color = sections
+            .get(section_idx)
+            .map(|section| section.format.color)
+            .unwrap_or(Color32::GRAY);
+        let len = line.trim_end_matches(['\n', '\r']).chars().count();
+        lines.push((len.min(u16::MAX as usize) as u16, color));
+        byte_offset += line.len();
+    }
+    lines
+}
+
 /// Drafts worth offering for recovery: stored for this workspace and not
 /// already identical to what is on disk.
 fn recoverable_drafts(store: &DraftStore, workspace: &Workspace) -> Vec<Draft> {
@@ -6981,6 +7113,17 @@ mod tests {
         assert!(ghost_recommendation(100, 20).starts_with("Recorded usage suggests"));
         assert!(ghost_recommendation(100, 30).starts_with("Recorded usage supports"));
         assert!(ghost_recommendation(9, 9).starts_with("Recorded usage suggests"));
+    }
+
+    #[test]
+    fn minimap_lines_capture_lengths_and_colors() {
+        let document =
+            Document::new(PathBuf::from("main.rs"), "fn main() {}\n\n  long line here\n".to_owned())
+                .unwrap();
+        let lines = build_minimap_lines(document.buffer.text(), document.layout());
+        let lengths: Vec<u16> = lines.iter().map(|(len, _)| *len).collect();
+        assert_eq!(lengths, vec![12, 0, 16]);
+        assert!(lines.iter().any(|(_, color)| *color != Color32::GRAY));
     }
 
     #[test]

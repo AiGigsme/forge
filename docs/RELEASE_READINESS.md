@@ -1,6 +1,6 @@
 # Release readiness — what would make others toss Forge?
 
-Date: 2026-12-10 (Forge 0.21.0; P0 items 1–2 addressed by 0.14/0.15, Git basics by 0.16, file ops/external-change safety by 0.17, find/replace by 0.18, workspace trust by 0.19, run configurations by 0.20, polyglot LSP v1 by 0.21; launch fix in 0.18.1)
+Date: 2026-12-10 (Forge 0.25.0; P0 items 1–2 addressed by 0.14/0.15, Git basics by 0.16, file ops/external-change safety by 0.17, find/replace by 0.18, workspace trust by 0.19, run configurations by 0.20, polyglot LSP by 0.21/0.25; launch fix in 0.18.1)
 
 ## Verdict
 
@@ -68,7 +68,8 @@ Honest v1 limits: **one server per workspace** (a mixed Rust+Python repo gets ru
 - Split panes; multi-cursor
 - Settings UI: font size, theme, keybindings reference, word-wrap toggle — ✅ 0.22 (persisted; theme-aware palettes; ghost metrics now persist too)
 - Hosted/BYOK provider option for users without a capable GPU (keeps local as default) — ✅ 0.24 (OpenAI-compatible agent chat; key from `FORGE_API_KEY` env, never persisted; FIM/embeddings/summary stay local)
-- Minimap (remaining); bracket matching ✅ 0.23, larger/binary handling ✅ 0.23 (2 MiB editable cap + read-only previews)
+- Minimap ✅ 0.25 (cached line strip + viewport indicator); bracket matching ✅ 0.23, larger/binary handling ✅ 0.23 (2 MiB editable cap + read-only previews)
+- Multi-server LSP ✅ 0.25 (all detected servers concurrently, path routing)
 - Ghost-text default-on decision from recorded metrics — decision aid ✅ 0.23 (persisted metrics + recommendation in Settings; stays opt-in until usage qualifies)
 
 ## P2 — breadth, not blockers

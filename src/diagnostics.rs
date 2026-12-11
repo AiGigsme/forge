@@ -285,6 +285,12 @@ impl DiagnosticStore {
         })
     }
 
+    /// Encoding recorded for one open file by its serving actor
+    /// (multi-server workspaces mix encodings per language).
+    pub fn encoding_for(&self, path: &Path) -> Option<PositionEncodingKind> {
+        self.files.get(path).map(|file| file.encoding.clone())
+    }
+
     pub fn position_encoding(&self) -> PositionEncodingKind {
         self.files
             .values()

@@ -127,6 +127,73 @@ fn typescript_diagnostics_round_trip_in_temporary_workspace() {
     });
 }
 
+#[test]
+#[ignore = "requires rust-analyzer and pyright-langserver; mixed Rust+Python workspace (multi-server, 0.25)"]
+fn mixed_rust_and_python_workspace_runs_both_servers() {
+    let probe = |program: &str| {
+        Command::new(program)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !probe("rust-analyzer") || !probe("pyright") {
+        eprintln!("rust-analyzer and/or pyright missing; skipping mixed-workspace live test");
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"forge-mixed-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"forge-mixed-fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let rust_path = root.join("src/main.rs");
+    let rust_source = "fn main( { broken }\n";
+    fs::write(&rust_path, rust_source).unwrap();
+    let py_path = root.join("main.py");
+    let py_source = "x: int = \"text\"\n";
+    fs::write(&py_path, py_source).unwrap();
+
+    let diagnostics = DiagnosticStore::shared();
+    let lsp =
+        LspHandle::new_with_trust(root, diagnostics.clone(), egui::Context::default(), true);
+    let kinds = lsp.server_kinds();
+    assert!(
+        kinds.contains(&LspServerKind::RustAnalyzer) && kinds.contains(&LspServerKind::Pyright),
+        "expected both servers running, got {kinds:?}"
+    );
+    lsp.open_document(rust_path.clone(), 1, rust_source.to_owned());
+    lsp.open_document(py_path.clone(), 1, py_source.to_owned());
+
+    wait_until(
+        &lsp,
+        "rust diagnostics in mixed workspace",
+        Duration::from_secs(120),
+        || {
+            let store = read_store(&diagnostics);
+            store.published_version(&rust_path) == Some(1)
+                && !store
+                    .problems(Some(&rust_path), SeverityFilter::Error, 20)
+                    .is_empty()
+        },
+    );
+    wait_until(&lsp, "pyright diagnostics in mixed workspace", Duration::from_secs(60), || {
+        let store = read_store(&diagnostics);
+        !store
+            .problems(Some(&py_path), SeverityFilter::Error, 20)
+            .is_empty()
+    });
+}
+
 fn wait_until(
     lsp: &LspHandle,
     name: &str,
