@@ -111,7 +111,7 @@ Commands are structured `program + args`, never shell strings. The model can sta
 
 - `src/document.rs`: `RopeBuffer` adapts `ropey::Rope` to `egui::TextBuffer`. egui needs contiguous text for glyph layout, so a `String` is maintained only as a display cache. Each mutation also produces a tree-sitter `InputEdit` and sequential recorded LSP edits; `Document` applies tree edits before incremental reparsing through a grammar registry (Rust, Python, JavaScript/JSX, TypeScript/TSX, JSON). LSP document versions are monotonic. Each `Document` also keeps a SHA-256 `disk_hash` of the text as loaded/last saved; `save_checked` compares it against the current file so external edits/deletions become explicit conflicts instead of silent overwrites, while unconditional `save` remains for post-conflict overwrite and internal bookkeeping.
 - `src/lsp/protocol.rs`: bounded JSON-RPC `Content-Length` framing with fragmented/coalesced input and truncated-header/body tests.
-- `src/lsp/mod.rs`: rust-analyzer process lifecycle, initialization with negotiated sync kind, incremental/full `didChange` content changes, request routing, shutdown, and semantic response parsing.
+- `src/lsp/mod.rs`: language-server process lifecycle (one server per workspace in v1, selected by `LspServerKind::detect` marker priority Rust > Python > TypeScript, with per-kind command/install-hint/language routing via `serves_path` and correct `languageId`s), initialization with negotiated sync kind/encoding, incremental/full `didChange` content changes, request routing, shutdown, and semantic response parsing. The trust gate wraps whichever server would start.
 - `src/diagnostics.rs`: shared versioned diagnostic snapshots, severity filtering, pending-publication detection, and lock-safe accessors.
 - `src/text_position.rs`: rope/LSP position conversion for UTF-8 byte columns and UTF-16 code units.
 - `src/batch.rs`: validate-first multi-file application through a testable `BatchIo` abstraction, independent disk/buffer snapshots, per-write rechecks, reverse-order best-effort rollback, and creation/deletion support.
@@ -161,9 +161,11 @@ Completed: workspace trust gate — restricted mode (no LSP, no semantic indexin
 
 Completed: user-run configurations (Run panel with per-workspace program/args/env/cwd, PTY streaming, exit codes; trust-gated, agent-unreachable) (0.20).
 
+Completed: polyglot language servers v1 — marker-based single-server selection (rust-analyzer/Pyright/TypeScript), per-language routing and `languageId`s, Setup detection for all three servers with install hints, live Pyright + TypeScript diagnostics round-trip tests (0.21). Multi-server workspaces and TS7 compatibility remain future work.
+
 The remaining implementation order is:
 
-1. Polyglot LSP (Pyright/TypeScript servers), per RELEASE_READINESS P0 #8 — or an explicit Rust-first position.
-2. Decide ghost-text default-on from acceptance/latency metrics.
+1. Decide ghost-text default-on from acceptance/latency metrics.
+2. P1 polish from RELEASE_READINESS (settings UI, hosted/BYOK provider, minimap/bracket matching, larger-file handling).
 
 Two invariants apply throughout: asynchronous results must belong to the current document/task generation, and command approval remains separate from edit approval.

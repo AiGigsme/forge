@@ -1292,9 +1292,10 @@ impl ForgeApp {
                 self.apply_trust(true);
                 self.trust_prompt_dismissed = true;
                 self.sync_open_documents();
-                self.status =
-                    "Workspace trusted — rust-analyzer starting; semantic indexing enabled"
-                        .to_owned();
+                self.status = format!(
+                    "Workspace trusted — {} starting; semantic indexing enabled",
+                    self.lsp.server_label()
+                );
             }
             Err(error) => {
                 self.status = format!("Could not save the trust decision: {error}")
@@ -1308,7 +1309,7 @@ impl ForgeApp {
                 self.apply_trust(false);
                 self.trust_prompt_dismissed = true;
                 self.status =
-                    "Workspace restricted — rust-analyzer stopped; semantic indexing off"
+                    "Workspace restricted — language server stopped; semantic indexing off"
                         .to_owned();
             }
             Err(error) => self.status = format!("Could not revoke trust: {error}"),
@@ -1328,7 +1329,7 @@ impl ForgeApp {
                     self.apply_trust(false);
                     self.trust_prompt_dismissed = true;
                     self.status =
-                        "Current workspace restricted — rust-analyzer stopped; semantic indexing off"
+                        "Current workspace restricted — language server stopped; semantic indexing off"
                             .to_owned();
                 } else {
                     self.status = format!("Revoked trust for {path}");
@@ -1358,9 +1359,9 @@ impl ForgeApp {
                 ui.label(RichText::new(&display).strong());
                 ui.add_space(4.0);
                 ui.label(
-                    "Forge has not run rust-analyzer or built a semantic index for this folder. \
+                    "Forge has not started a language server or built a semantic index for this folder. \
                      Trusting it allows:\n\
-                     • rust-analyzer, which can run this repo's build scripts and proc macros\n\
+                     • a language server for this repo (rust-analyzer, Pyright, or TypeScript), which can run build scripts and proc macros\n\
                      • semantic indexing, which reads workspace files to build a local embedding index\n\
                      Restricted mode keeps the editor, exact search, file operations, terminal, \
                      and Git panel available. You can revoke trust anytime in Setup.",
@@ -1381,7 +1382,7 @@ impl ForgeApp {
             Action::Restrict => {
                 self.trust_prompt_dismissed = true;
                 self.status =
-                    "Workspace restricted — rust-analyzer off; semantic indexing off. Reopen this prompt from the status bar or Setup."
+                    "Workspace restricted — language server off; semantic indexing off. Reopen this prompt from the status bar or Setup."
                         .to_owned();
             }
         }
@@ -1670,14 +1671,14 @@ impl ForgeApp {
     fn restart_lsp_internal(&mut self) {
         if !self.workspace_trusted {
             self.status =
-                "Workspace is untrusted — trust it (Setup) before starting rust-analyzer"
+                "Workspace is untrusted — trust it (Setup) before starting the language server"
                     .to_owned();
             return;
         }
         self.clear_semantic_state();
         self.lsp.restart();
         self.sync_open_documents();
-        self.status = "Restarting rust-analyzer…".to_owned();
+        self.status = format!("Restarting {}…", self.lsp.server_label());
     }
 
     fn restart_lsp(&mut self) {
@@ -1697,7 +1698,8 @@ impl ForgeApp {
         self.next_lsp_restart = None;
         self.restart_lsp_internal();
         self.status = format!(
-            "Restarting rust-analyzer… (automatic attempt {})",
+            "Restarting {}… (automatic attempt {})",
+            self.lsp.server_label(),
             self.lsp_restart_attempts
         );
     }
@@ -1711,7 +1713,7 @@ impl ForgeApp {
                         self.next_lsp_restart = None;
                     }
                     LspStatus::Failed(error) => {
-                        self.status = format!("rust-analyzer failed: {error}");
+                        self.status = format!("Language server failed: {error}");
                         if self.lsp_restart_attempts < 3 && self.next_lsp_restart.is_none() {
                             let delay = Duration::from_secs(1u64 << self.lsp_restart_attempts.min(2));
                             self.next_lsp_restart = Some(Instant::now() + delay);
@@ -3282,7 +3284,11 @@ impl ForgeApp {
                 ui.horizontal(|ui| {
                     ui.heading(format!("Problems ({})", problems.len()));
                     ui.separator();
-                    ui.label(format!("rust-analyzer: {}", status.label()));
+                    ui.label(format!(
+                        "{}: {}",
+                        self.lsp.server_label(),
+                        status.label()
+                    ));
                     if status.is_running() && pending {
                         ui.spinner();
                         ui.label("updating");
@@ -3296,7 +3302,7 @@ impl ForgeApp {
                     ui.label(if status.is_running() {
                         "No published diagnostics."
                     } else {
-                        "Diagnostics are unavailable while rust-analyzer is not running."
+                        "Diagnostics are unavailable while the language server is not running."
                     });
                 }
                 if !self.lsp_logs.is_empty() {
@@ -3941,7 +3947,7 @@ impl ForgeApp {
                 .on_hover_text("Forward (Alt+→)")
                 .clicked();
             ui.label(RichText::new(path_label).small().color(Color32::from_rgb(145, 155, 175)));
-            if document.path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            if self.lsp.serves_path(&document.path) {
                 definition = ui.small_button("Definition  F12").clicked();
                 hover = ui.small_button("Hover").clicked();
                 completion = ui.small_button("Complete  Ctrl-Space").clicked();
@@ -4262,7 +4268,7 @@ impl ForgeApp {
 
         ui.horizontal_wrapped(|ui| {
             let build = if !report.diagnostics_available {
-                "Build: unknown (rust-analyzer not running)".to_owned()
+                "Build: unknown (language server not running)".to_owned()
             } else if report.diagnostics_pending {
                 "Build: diagnostics pending".to_owned()
             } else {
@@ -4458,7 +4464,7 @@ impl ForgeApp {
 
     fn show_setup(&mut self, ui: &mut egui::Ui) {
         ui.heading("Setup");
-        ui.label("Forge runs locally: Ollama serves the models, rust-analyzer powers Rust intelligence. Nothing here runs until you click.");
+        ui.label("Forge runs locally: Ollama serves the models, language servers power diagnostics and navigation. Nothing here runs until you click.");
         ui.add_space(8.0);
 
         ui.separator();
@@ -4466,12 +4472,12 @@ impl ForgeApp {
         if self.workspace_trusted {
             ui.colored_label(
                 Color32::from_rgb(120, 220, 150),
-                "✓ This workspace is trusted: rust-analyzer may run and semantic indexing is enabled.",
+                "✓ This workspace is trusted: its language server may run and semantic indexing is enabled.",
             );
         } else {
             ui.colored_label(
                 Color32::from_rgb(229, 192, 123),
-                "⚠ This workspace is untrusted (restricted): rust-analyzer is not started and semantic indexing is off. Editor, exact search, file operations, terminal, and the Git panel remain available.",
+                "⚠ This workspace is untrusted (restricted): no language server is started and semantic indexing is off. Editor, exact search, file operations, terminal, and the Git panel remain available.",
             );
         }
         ui.horizontal(|ui| {
@@ -4485,7 +4491,7 @@ impl ForgeApp {
         });
         ui.label(
             RichText::new(
-                "Trusting lets rust-analyzer run this repo's build scripts and proc macros, and lets the agent build a local embedding index over its files. Revoke at any time.",
+                "Trusting lets a language server run this repo's build scripts and proc macros, and lets the agent build a local embedding index over its files. Revoke at any time.",
             )
             .small()
             .color(Color32::from_rgb(145, 155, 175)),
@@ -4522,7 +4528,7 @@ impl ForgeApp {
                 ui.horizontal(|ui| {
                     if self.setup.is_checking() {
                         ui.spinner();
-                        ui.label("Checking Ollama and rust-analyzer…");
+                        ui.label("Checking Ollama and language servers…");
                     } else {
                         ui.label("Not checked yet.");
                         if ui.button("Check now").clicked() {
@@ -4578,6 +4584,36 @@ impl ForgeApp {
                             }
                             ui.label(RichText::new("rustup component add rust-analyzer").monospace().small());
                         });
+                    }
+                }
+                match &checks.pyright {
+                    Some(version) => {
+                        ui.colored_label(
+                            Color32::from_rgb(120, 220, 150),
+                            format!("✓ Pyright (Python): {version}"),
+                        );
+                    }
+                    None => {
+                        ui.colored_label(
+                            Color32::from_rgb(240, 130, 140),
+                            "✗ Pyright not found (Python diagnostics/navigation unavailable)",
+                        );
+                        ui.label(RichText::new("pip install pyright  •  or  brew install pyright").monospace().small());
+                    }
+                }
+                match &checks.typescript {
+                    Some(version) => {
+                        ui.colored_label(
+                            Color32::from_rgb(120, 220, 150),
+                            format!("✓ TypeScript language server: {version}"),
+                        );
+                    }
+                    None => {
+                        ui.colored_label(
+                            Color32::from_rgb(240, 130, 140),
+                            "✗ typescript-language-server not found (TS/JS diagnostics/navigation unavailable)",
+                        );
+                        ui.label(RichText::new("npm install -g typescript-language-server  •  and in the project: npm install -D typescript@5").monospace().small());
                     }
                 }
                 if checks.ollama_error.is_none() && !checks.models.is_empty() {
@@ -5777,7 +5813,7 @@ impl ForgeApp {
             ("Refresh Files", PaletteAction::RefreshFiles),
             ("Run Cargo Check", PaletteAction::RunChecks),
             ("Run Cargo Tests", PaletteAction::RunTests),
-            ("Restart rust-analyzer", PaletteAction::RestartLsp),
+            ("Restart Language Server", PaletteAction::RestartLsp),
             ("Toggle Problems Panel", PaletteAction::ToggleProblems),
             ("Quick Open File", PaletteAction::QuickOpen),
             ("Global Search", PaletteAction::GlobalSearch),
@@ -6020,7 +6056,7 @@ impl ForgeApp {
     fn show_semantic_windows(&mut self, ui: &mut egui::Ui) {
         if let Some(text) = &self.hover_text {
             let mut open = true;
-            egui::Window::new("rust-analyzer hover")
+            egui::Window::new("Hover")
                 .collapsible(false)
                 .resizable(true)
                 .default_size([420.0, 180.0])

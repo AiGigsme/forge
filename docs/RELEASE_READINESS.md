@@ -1,6 +1,6 @@
 # Release readiness — what would make others toss Forge?
 
-Date: 2026-12-10 (Forge 0.20.0; P0 items 1–2 addressed by 0.14/0.15, Git basics by 0.16, file ops/external-change safety by 0.17, find/replace by 0.18, workspace trust by 0.19, run configurations by 0.20; launch fix in 0.18.1)
+Date: 2026-12-10 (Forge 0.21.0; P0 items 1–2 addressed by 0.14/0.15, Git basics by 0.16, file ops/external-change safety by 0.17, find/replace by 0.18, workspace trust by 0.19, run configurations by 0.20, polyglot LSP v1 by 0.21; launch fix in 0.18.1)
 
 ## Verdict
 
@@ -57,9 +57,11 @@ Still available pre-trust, by design: editor, explorer/file operations, exact se
 
 The Run panel manages named, per-workspace configurations (program + arguments + environment + working directory) with Cargo/Python/Node presets, and executes them directly under a PTY (no shell): streamed ANSI-stripped output, resize, Stop, and exit-code reporting. Argument entry supports shell-style quoting; env is `KEY=value` lines with validated names; the working directory must resolve inside the workspace. Configs live in app-data (owner-only), never in the repo, so cloning a project cannot define what Forge runs. Running is **user-run and trust-gated** (untrusted workspaces cannot launch configurations), and remains fully separate from agent verification — the agent still has no shell and `request_command` still only stages approval-gated `cargo check`/`cargo test`. A full debugger remains P1.
 
-### 8. Polyglot language servers
+### 8. Polyglot language servers — ✅ implemented in 0.21.0 (v1: single server per workspace)
 
-Python/TypeScript/JavaScript/JSON get highlighting only; diagnostics/navigation require Rust. Needed: generalize the existing LSP client to Pyright and typescript-language-server with detection and install hints — or explicitly position Forge as Rust-first until then.
+The existing LSP client is generalized beyond rust-analyzer: workspaces select **rust-analyzer** (`Cargo.toml`), **Pyright** (`pyproject.toml`/`requirements.txt`/`setup.py`/…), or **typescript-language-server** (`package.json`/`tsconfig.json`) by marker files, in that priority. Diagnostics, definition, hover, and completion flow through the same framed client with negotiated sync/encoding and correct per-language `languageId`s; the editor's semantic buttons appear for whichever files the running server serves; Setup checks all three servers and shows install hints (including the workspace `typescript` devDependency requirement). The trust gate wraps whichever server would start. JSON remains syntax-only.
+
+Honest v1 limits: **one server per workspace** (a mixed Rust+Python repo gets rust-analyzer only — a multi-server manager is future work), and **TypeScript 7 workspaces currently fail initialize** because TS 7 dropped `tsserver.js` (use `typescript@5` in the workspace until typescript-language-server supports TS 7; the failure surfaces clearly in Problems). Both limits were found by live round-trip tests (Pyright + TypeScript diagnostics publish/clear verified, 0.21).
 
 ## P1 — needed for daily comfort
 
@@ -84,6 +86,6 @@ Python/TypeScript/JavaScript/JSON get highlighting only; diagnostics/navigation 
 | 0.16 | Git panel (status/diff/stage/unstage/commit/branch) |
 | 0.17 | File operations + external-change safety + autosaved drafts/crash recovery |
 | 0.18 | In-file find/replace + go-to-line |
-| 1.0 | Python/TypeScript LSP |
+| 1.0 | P1 polish (settings UI, hosted/BYOK provider, minimap/bracket matching) + multi-server LSP |
 
 The agent core (reviewed batches, checkpoints, approved verification, hybrid retrieval, Analyzer) is already the differentiator. P0 is mostly the unglamorous shell around it.

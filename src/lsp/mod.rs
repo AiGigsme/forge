@@ -111,6 +111,79 @@ enum LspCommand {
     Shutdown,
 }
 
+/// Which language server Forge runs for a workspace (Forge 0.21).
+///
+/// One server at a time (v1): detection priority is Rust > Python >
+/// TypeScript/JavaScript by workspace marker files. Mixed-language
+/// workspaces get the highest-priority server; the others stay
+/// syntax-only until a multi-server manager replaces this selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LspServerKind {
+    RustAnalyzer,
+    Pyright,
+    TypeScript,
+}
+
+impl LspServerKind {
+    pub fn detect(root: &Path) -> Option<Self> {
+        let has = |name: &str| root.join(name).is_file();
+        if has("Cargo.toml") {
+            Some(Self::RustAnalyzer)
+        } else if has("pyproject.toml")
+            || has("setup.py")
+            || has("setup.cfg")
+            || has("requirements.txt")
+            || has("Pipfile")
+        {
+            Some(Self::Pyright)
+        } else if has("package.json") || has("tsconfig.json") || has("jsconfig.json") {
+            Some(Self::TypeScript)
+        } else {
+            None
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "rust-analyzer",
+            Self::Pyright => "Pyright",
+            Self::TypeScript => "TypeScript language server",
+        }
+    }
+
+    pub fn command(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::RustAnalyzer => ("rust-analyzer", &[]),
+            Self::Pyright => ("pyright-langserver", &["--stdio"]),
+            Self::TypeScript => ("typescript-language-server", &["--stdio"]),
+        }
+    }
+
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "install it with `rustup component add rust-analyzer`",
+            Self::Pyright => "install it with `pip install pyright` or `brew install pyright`",
+            Self::TypeScript => {
+                "install it with `npm install -g typescript-language-server` and add typescript@5 to the workspace (`npm install -D typescript@5`; TS 7 dropped tsserver.js)"
+            }
+        }
+    }
+
+    pub fn serves_path(self, path: &Path) -> bool {
+        let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        match self {
+            Self::RustAnalyzer => extension == "rs",
+            Self::Pyright => matches!(extension, "py" | "pyi"),
+            Self::TypeScript => matches!(
+                extension,
+                "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs"
+            ),
+        }
+    }
+}
+
 pub struct LspHandle {
     root: PathBuf,
     diagnostics: SharedDiagnostics,
@@ -118,10 +191,12 @@ pub struct LspHandle {
     runtime: Option<Runtime>,
     commands: Option<UnboundedSender<LspCommand>>,
     events: Receiver<LspEvent>,
-    /// Workspace trust gate (Forge 0.19): while false, no rust-analyzer
+    /// Workspace trust gate (Forge 0.19): while false, no language-server
     /// process is ever started — starting one can execute build scripts
     /// and proc macros from an untrusted workspace.
     trusted: bool,
+    /// Server selected for the current root (set while running).
+    server: Option<LspServerKind>,
 }
 
 impl LspHandle {
@@ -144,11 +219,26 @@ impl LspHandle {
             commands: None,
             events,
             trusted,
+            server: None,
         };
-        if handle.trusted && handle.root.join("Cargo.toml").is_file() {
+        if handle.trusted {
             handle.start();
         }
         handle
+    }
+
+    pub fn server_kind(&self) -> Option<LspServerKind> {
+        self.server
+    }
+
+    pub fn server_label(&self) -> &'static str {
+        self.server.map_or("language server", LspServerKind::label)
+    }
+
+    /// Whether the running server handles this path (drives document sync
+    /// routing and the editor's semantic-action buttons).
+    pub fn serves_path(&self, path: &Path) -> bool {
+        self.server.is_some_and(|kind| kind.serves_path(path))
     }
 
     pub fn is_trusted(&self) -> bool {
@@ -166,7 +256,7 @@ impl LspHandle {
     pub fn set_trusted(&mut self, trusted: bool, autostart: bool) {
         self.trusted = trusted;
         if trusted {
-            if autostart && self.runtime.is_none() && self.root.join("Cargo.toml").is_file() {
+            if autostart && self.runtime.is_none() {
                 self.start();
             }
         } else {
@@ -179,9 +269,14 @@ impl LspHandle {
     }
 
     pub fn start(&mut self) {
-        if self.runtime.is_some() {
+        if self.runtime.is_some() || !self.trusted {
             return;
         }
+        let Some(kind) = LspServerKind::detect(&self.root) else {
+            self.server = None;
+            return;
+        };
+        self.server = Some(kind);
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -203,6 +298,7 @@ impl LspHandle {
         self.runtime.as_ref().expect("runtime was just assigned").spawn(
             run_lsp(
                 epoch,
+                kind,
                 self.root.clone(),
                 command_receiver,
                 event_sender,
@@ -223,7 +319,7 @@ impl LspHandle {
         self.stop();
         self.root = root;
         write_store(&self.diagnostics).clear();
-        if self.trusted && self.root.join("Cargo.toml").is_file() {
+        if self.trusted {
             self.start();
         }
     }
@@ -232,12 +328,12 @@ impl LspHandle {
         read_store(&self.diagnostics).position_encoding()
     }
 
-    fn is_rust(path: &Path) -> bool {
-        path.extension().and_then(|extension| extension.to_str()) == Some("rs")
+    fn serves(&self, path: &Path) -> bool {
+        self.serves_path(path)
     }
 
     pub fn open_document(&self, path: PathBuf, version: i64, text: String) {
-        if !Self::is_rust(&path) {
+        if !self.serves(&path) {
             return;
         }
         let encoding = self.position_encoding();
@@ -252,7 +348,7 @@ impl LspHandle {
         text: String,
         edits: Vec<RecordedLspEdit>,
     ) {
-        if !Self::is_rust(&path) {
+        if !self.serves(&path) {
             return;
         }
         let encoding = self.position_encoding();
@@ -272,7 +368,7 @@ impl LspHandle {
         text: String,
         edits: Vec<RecordedLspEdit>,
     ) {
-        if !Self::is_rust(&path) {
+        if !self.serves(&path) {
             return;
         }
         self.send(LspCommand::Save {
@@ -284,7 +380,7 @@ impl LspHandle {
     }
 
     pub fn close_document(&self, path: PathBuf) {
-        if !Self::is_rust(&path) {
+        if !self.serves(&path) {
             return;
         }
         write_store(&self.diagnostics).close_document(&path);
@@ -346,6 +442,7 @@ impl LspHandle {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+        self.server = None;
         self.set_status(LspStatus::Stopped);
     }
 
@@ -368,6 +465,7 @@ impl Drop for LspHandle {
 
 async fn run_lsp(
     epoch: u64,
+    kind: LspServerKind,
     root: PathBuf,
     commands: UnboundedReceiver<LspCommand>,
     events: Sender<LspEvent>,
@@ -383,6 +481,7 @@ async fn run_lsp(
     );
     let failure = match run_lsp_inner(
         epoch,
+        kind,
         root,
         commands,
         events.clone(),
@@ -409,29 +508,34 @@ async fn run_lsp(
 
 async fn run_lsp_inner(
     epoch: u64,
+    kind: LspServerKind,
     root: PathBuf,
     mut commands: UnboundedReceiver<LspCommand>,
     events: Sender<LspEvent>,
     context: Context,
     diagnostics: SharedDiagnostics,
 ) -> Result<()> {
-    let mut child = spawn_server(&root)?;
-    let stdin = child.stdin.take().context("rust-analyzer stdin is missing")?;
+    let label = kind.label();
+    let mut child = spawn_server(kind, &root)?;
+    let stdin = child
+        .stdin
+        .take()
+        .with_context(|| format!("{label} stdin is missing"))?;
     let stdout = child
         .stdout
         .take()
-        .context("rust-analyzer stdout is missing")?;
+        .with_context(|| format!("{label} stdout is missing"))?;
     let stderr = child
         .stderr
         .take()
-        .context("rust-analyzer stderr is missing")?;
+        .with_context(|| format!("{label} stderr is missing"))?;
 
-    spawn_stderr_logger(stderr, events.clone(), context.clone());
+    spawn_stderr_logger(stderr, events.clone(), context.clone(), label);
     let mut reader = BufReader::new(stdout);
     let mut writer = stdin;
     let root_url = Url::from_directory_path(&root)
         .map_err(|()| anyhow::anyhow!("cannot convert workspace to a URI"))?;
-    let (encoding, sync_kind) = initialize(&mut reader, &mut writer, &root_url).await?;
+    let (encoding, sync_kind) = initialize(&mut reader, &mut writer, &root_url, label).await?;
     set_status(
         epoch,
         LspStatus::Running,
@@ -447,6 +551,7 @@ async fn run_lsp_inner(
 
     let mut actor = Actor {
         epoch,
+        server_label: label,
         encoding,
         sync_kind,
         open_documents: HashSet::new(),
@@ -499,26 +604,35 @@ async fn run_lsp_inner(
     reader_task.abort();
     let _ = child.start_kill();
     if !running {
-        bail!("rust-analyzer connection closed unexpectedly");
+        bail!("{label} connection closed unexpectedly");
     }
     Ok(())
 }
 
-fn spawn_server(root: &Path) -> Result<Child> {
-    tokio::process::Command::new("rust-analyzer")
+fn spawn_server(kind: LspServerKind, root: &Path) -> Result<Child> {
+    let (program, args) = kind.command();
+    tokio::process::Command::new(program)
+        .args(args)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("failed to start rust-analyzer; install it with `rustup component add rust-analyzer`")
+        .with_context(|| {
+            format!(
+                "failed to start {}; {}",
+                kind.label(),
+                kind.install_hint()
+            )
+        })
 }
 
 async fn initialize(
     reader: &mut BufReader<ChildStdout>,
     writer: &mut ChildStdin,
     root: &Url,
+    label: &str,
 ) -> Result<(PositionEncodingKind, SyncKind)> {
     let workspace_name = root
         .path_segments()
@@ -553,7 +667,7 @@ async fn initialize(
     let response = tokio::time::timeout(INITIALIZE_TIMEOUT, async {
         loop {
             let Some(message) = read_message(reader).await? else {
-                bail!("rust-analyzer exited during initialization");
+                bail!("{label} exited during initialization");
             };
             if message.get("id").and_then(Value::as_i64) == Some(0)
                 && message.get("method").is_none()
@@ -570,7 +684,7 @@ async fn initialize(
         }
     })
     .await
-    .context("timed out initializing rust-analyzer")??;
+    .with_context(|| format!("timed out initializing {label}"))??;
 
     write_message(
         writer,
@@ -672,11 +786,12 @@ fn spawn_stderr_logger(
     stderr: tokio::process::ChildStderr,
     events: Sender<LspEvent>,
     context: Context,
+    label: &'static str,
 ) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            emit(&events, &context, LspEvent::Log(format!("rust-analyzer: {line}")));
+            emit(&events, &context, LspEvent::Log(format!("{label}: {line}")));
         }
     });
 }
@@ -697,6 +812,7 @@ struct PendingRequest {
 
 struct Actor {
     epoch: u64,
+    server_label: &'static str,
     encoding: PositionEncodingKind,
     sync_kind: SyncKind,
     open_documents: HashSet<Url>,
@@ -720,7 +836,7 @@ impl Actor {
                 self.send(json!({
                     "jsonrpc":"2.0",
                     "method":"textDocument/didOpen",
-                    "params": {"textDocument": {"uri":url.as_str(),"languageId":"rust","version":version,"text":text}}
+                    "params": {"textDocument": {"uri":url.as_str(),"languageId":language_id_for_path(&path),"version":version,"text":text}}
                 }));
             }
             LspCommand::Change {
@@ -860,7 +976,7 @@ impl Actor {
                     emit(
                         &self.events,
                         &self.context,
-                        LspEvent::Log(format!("rust-analyzer: {text}")),
+                        LspEvent::Log(format!("{}: {text}", self.server_label)),
                     );
                 }
                 _ => {}
@@ -1012,6 +1128,21 @@ impl Actor {
 
     fn send(&self, message: Value) {
         let _ = self.outgoing.send(message);
+    }
+}
+
+/// LSP `languageId` for a path, by extension. Servers correct wrong ids,
+/// but sending the right one avoids a class of silent mismatches.
+fn language_id_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("rs") => "rust",
+        Some("py" | "pyi") => "python",
+        Some("ts" | "mts" | "cts") => "typescript",
+        Some("tsx") => "typescriptreact",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("jsx") => "javascriptreact",
+        Some("json") => "json",
+        _ => "plaintext",
     }
 }
 
@@ -1188,6 +1319,70 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("document notification deadlocked the diagnostics lock");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn server_detection_prioritizes_rust_then_python_then_typescript() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        assert_eq!(LspServerKind::detect(root), None);
+
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        assert_eq!(LspServerKind::detect(root), Some(LspServerKind::TypeScript));
+
+        std::fs::write(root.join("requirements.txt"), "requests\n").unwrap();
+        assert_eq!(LspServerKind::detect(root), Some(LspServerKind::Pyright));
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        assert_eq!(
+            LspServerKind::detect(root),
+            Some(LspServerKind::RustAnalyzer)
+        );
+    }
+
+    #[test]
+    fn server_kinds_serve_only_their_languages() {
+        use std::path::PathBuf as P;
+        assert!(LspServerKind::RustAnalyzer.serves_path(&P::from("a.rs")));
+        assert!(!LspServerKind::RustAnalyzer.serves_path(&P::from("a.py")));
+        assert!(LspServerKind::Pyright.serves_path(&P::from("a.py")));
+        assert!(LspServerKind::Pyright.serves_path(&P::from("a.pyi")));
+        assert!(!LspServerKind::Pyright.serves_path(&P::from("a.rs")));
+        for file in ["a.ts", "a.tsx", "a.js", "a.jsx", "a.mts", "a.cjs"] {
+            assert!(
+                LspServerKind::TypeScript.serves_path(&P::from(file)),
+                "{file}"
+            );
+        }
+        assert!(!LspServerKind::TypeScript.serves_path(&P::from("a.py")));
+        assert_eq!(
+            LspServerKind::Pyright.command(),
+            ("pyright-langserver", &["--stdio"][..])
+        );
+        assert_eq!(
+            LspServerKind::TypeScript.command(),
+            ("typescript-language-server", &["--stdio"][..])
+        );
+    }
+
+    #[test]
+    fn python_workspace_handle_selects_pyright_when_trusted() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
+        let diagnostics = crate::diagnostics::DiagnosticStore::shared();
+        let mut handle = LspHandle::new_with_trust(
+            directory.path().canonicalize().unwrap(),
+            diagnostics,
+            Context::default(),
+            false,
+        );
+        assert!(!handle.is_running());
+        assert_eq!(handle.server_kind(), None);
+        handle.set_trusted(true, true);
+        assert_eq!(handle.server_kind(), Some(LspServerKind::Pyright));
+        assert!(handle.is_running());
+        handle.stop();
+        assert_eq!(handle.server_kind(), None);
     }
 
     #[test]

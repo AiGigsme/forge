@@ -19,6 +19,8 @@ pub struct SetupChecks {
     pub models: Vec<LocalModel>,
     pub ollama_error: Option<String>,
     pub rust_analyzer: Option<String>,
+    pub pyright: Option<String>,
+    pub typescript: Option<String>,
 }
 
 #[derive(Debug)]
@@ -96,6 +98,8 @@ impl SetupHandle {
                 models,
                 ollama_error,
                 rust_analyzer: rust_analyzer_version(),
+                pyright: pyright_version(),
+                typescript: binary_version("typescript-language-server", &["--version"]),
             })));
             context.request_repaint();
         });
@@ -265,8 +269,19 @@ fn install_rust_analyzer(
 }
 
 fn rust_analyzer_version() -> Option<String> {
-    let mut child = Command::new("rust-analyzer")
-        .arg("--version")
+    binary_version("rust-analyzer", &["--version"])
+}
+
+fn pyright_version() -> Option<String> {
+    // `pyright --version` works standalone; `pyright-langserver` has no
+    // --version flag (it expects --stdio), so probe the CLI first.
+    binary_version("pyright", &["--version"])
+        .or_else(|| binary_version("pyright-langserver", &["--version"]))
+}
+
+fn binary_version(program: &str, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -298,6 +313,14 @@ fn rust_analyzer_version() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_version_missing_binary_is_none() {
+        assert_eq!(
+            binary_version("forge-definitely-missing-binary-xyz", &["--version"]),
+            None
+        );
+    }
 
     #[test]
     fn pull_progress_formats_percent_and_status() {
