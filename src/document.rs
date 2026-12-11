@@ -249,6 +249,61 @@ impl TextBuffer for RopeBuffer {
     }
 }
 
+/// Find the counterpart of the bracket at `cursor_char` (or immediately
+/// before it, where cursors usually sit after typing a bracket).
+/// Returns char indices of the pair. Naive scan over `(){}[]` — brackets
+/// inside strings/comments are not skipped (v1); angle brackets are
+/// excluded because they are operators/generic markers in most grammars.
+pub fn matching_bracket(text: &str, cursor_char: usize) -> Option<(usize, usize)> {
+    fn pair_of(character: char) -> Option<(char, char)> {
+        match character {
+            '(' => Some(('(', ')')),
+            '{' => Some(('{', '}')),
+            '[' => Some(('[', ']')),
+            ')' => Some(('(', ')')),
+            '}' => Some(('{', '}')),
+            ']' => Some(('[', ']')),
+            _ => None,
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for start in [cursor_char, cursor_char.saturating_sub(1)] {
+        let Some(&character) = chars.get(start) else {
+            continue;
+        };
+        let Some((open, close)) = pair_of(character) else {
+            continue;
+        };
+        if character == open {
+            let mut depth = 0usize;
+            for (index, next) in chars.iter().enumerate().skip(start + 1) {
+                if *next == open {
+                    depth += 1;
+                } else if *next == close {
+                    if depth == 0 {
+                        return Some((start, index));
+                    }
+                    depth -= 1;
+                }
+            }
+        } else {
+            let mut depth = 0usize;
+            for index in (0..start).rev() {
+                let previous = chars[index];
+                if previous == close {
+                    depth += 1;
+                } else if previous == open {
+                    if depth == 0 {
+                        return Some((index, start));
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_has_error(path: &Path, text: &str) -> Option<bool> {
     let grammar = grammar_for_path(path)?;
     let mut parser = Parser::new();
@@ -390,6 +445,10 @@ pub struct Document {
     /// (not used by the editor-open path today). Compared at save time so
     /// external changes are never silently overwritten (Forge 0.17).
     disk_hash: Option<String>,
+    /// Read-only preview documents (binary / over-limit files, Forge 0.23):
+    /// never editable in the UI and never savable, so a preview can never
+    /// overwrite the original bytes.
+    read_only: bool,
     /// Editor font size in points (Settings, Forge 0.22); layout jobs are
     /// rebuilt with it on change.
     font_size: f32,
@@ -453,6 +512,7 @@ impl Document {
             diagnostics_revision: 0,
             rendered_diagnostics_revision: 0,
             disk_hash,
+            read_only: false,
             font_size: EDITOR_FONT_SIZE,
             dark: true,
         })
@@ -481,6 +541,14 @@ impl Document {
 
     pub fn disk_hash(&self) -> Option<&str> {
         self.disk_hash.as_deref()
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     pub fn font_size(&self) -> f32 {
@@ -556,6 +624,9 @@ impl Document {
     /// conflict "Overwrite" choice and by batch-apply bookkeeping via
     /// `mark_clean`). Interactive saves go through `save_checked` instead.
     pub fn save(&mut self) -> Result<()> {
+        if self.read_only {
+            bail!("read-only document cannot be saved");
+        }
         atomic_write(&self.path, self.buffer.text())?;
         self.dirty = false;
         self.disk_hash = Some(text_hash(self.buffer.text()));
@@ -567,6 +638,11 @@ impl Document {
     /// deletion, or unexpected creation) is a `SaveFailure::Conflict` and
     /// nothing is written — the caller drives Reload / Save As / Overwrite.
     pub fn save_checked(&mut self) -> Result<(), SaveFailure> {
+        if self.read_only {
+            return Err(SaveFailure::Io(
+                "read-only document (binary or large-file preview) cannot be saved".to_owned(),
+            ));
+        }
         let disk = self.current_disk_hash()?;
         let unchanged = match (&self.disk_hash, &disk) {
             (Some(base), Some(current)) => base == current,
@@ -968,6 +1044,39 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
         document.replace_all("copy v2\n");
         document.save_checked().unwrap();
+    }
+
+    #[test]
+    fn matching_bracket_finds_pairs_at_and_before_cursor() {
+        assert_eq!(matching_bracket("(a)", 0), Some((0, 2)));
+        assert_eq!(matching_bracket("(a)", 3), Some((0, 2))); // cursor after ')'
+        assert_eq!(matching_bracket("(a)", 2), Some((0, 2))); // cursor on ')'
+        assert_eq!(matching_bracket("{a[b]c}", 2), Some((2, 4)));
+        assert_eq!(matching_bracket("{a[b]c}", 0), Some((0, 6)));
+        assert_eq!(matching_bracket("fn f(x) { y }", 8), Some((8, 12)));
+        // Cursor in plain text away from any bracket.
+        assert_eq!(matching_bracket("hello", 2), None);
+        assert_eq!(matching_bracket("(ab)", 2), None);
+        // Unmatched brackets and empty text.
+        assert_eq!(matching_bracket("(a", 0), None);
+        assert_eq!(matching_bracket("a)", 2), None);
+        assert_eq!(matching_bracket("", 0), None);
+    }
+
+    #[test]
+    fn read_only_documents_refuse_saves() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, mut document) = disk_document(directory.path(), "bin.dat", "preview");
+        document.set_read_only(true);
+        document.replace_all("tampered");
+        assert!(document.save().is_err());
+        assert_eq!(
+            document.save_checked(),
+            Err(SaveFailure::Io(
+                "read-only document (binary or large-file preview) cannot be saved".to_owned()
+            ))
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "preview");
     }
 
     #[test]

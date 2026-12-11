@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-10, Forge 0.22.0)
+## Current state (2026-12-10, Forge 0.23.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -87,6 +87,11 @@ living state files — update them after changes.
   Dark/Light/System theme with matching editor palettes, keybindings
   reference, and ghost-text metrics persisted across sessions (Settings
   shows them + Reset). Ghost text remains opt-in pending the metrics call.
+- Bracket matching + large/binary files (0.23): cursor bracket pairs
+  highlighted (naive `(){}[]` scan); editable read cap raised to 2 MiB;
+  binary/over-limit files open as read-only previews (save-guarded,
+  no LSP sync, no TextEdit); ghost recommendation in Settings stays
+  opt-in until volume + ≥30% acceptance (real metrics were empty at 0.23).
 
 ## Validation commands
 
@@ -111,11 +116,11 @@ cargo build --release
 
 ## Next P0 items (in order, from RELEASE_READINESS.md)
 
-1. Ghost-text default-on decision from metrics (now persisted across
-   sessions — check Settings → Ghost Text Metrics after real usage)
-2. Remaining P1 polish: hosted/BYOK provider, minimap/bracket matching,
-   larger/binary file handling, multi-server LSP (mixed-language
-   workspaces), TS 7 support when typescript-language-server grows it
+1. Ghost-text default-on decision once persisted metrics qualify
+   (Settings → Ghost Text Metrics shows the live recommendation)
+2. Remaining P1: hosted/BYOK provider (local default), minimap, split
+   panes/multi-cursor, multi-server LSP (mixed-language workspaces),
+   TS 7 support when typescript-language-server grows it
 
 ## Invariants not to break
 

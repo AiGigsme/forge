@@ -2673,13 +2673,42 @@ impl ForgeApp {
                 self.status = format!("Opened {}", self.workspace.display_path(&resolved));
                 self.mark_session_dirty();
             }
-            Err(error) => self.status = error,
+            Err(error) => {
+                // Binary / over-limit files open as read-only previews
+                // instead of failing outright (Forge 0.23).
+                match large_or_binary_preview(&resolved)
+                    .and_then(|text| Document::new(resolved.clone(), text).ok())
+                {
+                    Some(mut document) => {
+                        if record_history {
+                            self.record_navigation();
+                        }
+                        self.style_new_document(&mut document);
+                        document.set_read_only(true);
+                        self.documents.push(document);
+                        self.active = Some(self.documents.len() - 1);
+                        self.center_mode = CenterMode::Code;
+                        self.status = format!(
+                            "Opened read-only preview of {} (binary or larger than the 2 MiB editor limit)",
+                            self.workspace.display_path(&resolved)
+                        );
+                        self.mark_session_dirty();
+                    }
+                    None => self.status = error,
+                }
+            }
         }
     }
 
     fn save_active(&mut self) {
         let Some(index) = self.active else {
             self.status = "No active file to save".to_owned();
+            return;
+        };
+        if self.documents[index].read_only() {
+            self.status =
+                "This is a read-only preview (binary or large file) and cannot be saved"
+                    .to_owned();
             return;
         };
         match self.documents[index].save_checked() {
@@ -4028,6 +4057,26 @@ impl ForgeApp {
                 }));
             }
         }
+        // Bracket-pair highlight for the bracket at the cursor (0.23).
+        if !document.read_only() {
+            if let Some(location) = &self.cursor_location {
+                if location.path == document.path {
+                    if let Some((first, second)) = crate::document::matching_bracket(
+                        document.buffer.text(),
+                        location.char_index,
+                    ) {
+                        let rope = document.buffer.rope();
+                        for index in [first, second] {
+                            decorations.push(DiagnosticDecoration {
+                                range: rope.char_to_byte(index)
+                                    ..rope.char_to_byte(index + 1),
+                                color: Color32::from_rgb(90, 160, 255),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         document.set_diagnostic_decorations(decorations);
         if let Err(error) = document.refresh_syntax() {
             self.status = format!("Syntax parsing failed: {error}");
@@ -4052,6 +4101,36 @@ impl ForgeApp {
                 find_toggle = true;
             }
         });
+
+        if document.read_only() {
+            ui.label(
+                RichText::new(
+                    "Read-only preview — this file is binary or above the editor size limit; editing is disabled so the original cannot be overwritten.",
+                )
+                .color(Color32::from_rgb(229, 192, 123)),
+            );
+            ScrollArea::vertical()
+                .id_salt("readonly_preview")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(document.buffer.text()).monospace().small(),
+                        )
+                        .wrap_mode(TextWrapMode::Extend)
+                        .selectable(true),
+                    );
+                });
+            if back {
+                self.navigate_history(false);
+                return;
+            }
+            if forward {
+                self.navigate_history(true);
+                return;
+            }
+            return;
+        }
 
         let editor_id = egui::Id::unique(("code_editor", &document.path));
         if let Some(char_index) = self
@@ -5808,6 +5887,11 @@ impl ForgeApp {
                 .small()
                 .color(Color32::from_rgb(145, 155, 175)),
         );
+        ui.label(
+            RichText::new(ghost_recommendation(self.ghost_shown, self.ghost_accepted))
+                .small()
+                .strong(),
+        );
         if ui.small_button("Reset metrics").clicked() {
             self.ghost_requests = 0;
             self.ghost_shown = 0;
@@ -6651,6 +6735,59 @@ impl eframe::App for ForgeApp {
     }
 }
 
+/// Read-only preview text for files the editor cannot open as editable
+/// buffers (binary contents or above the read cap, Forge 0.23). Returns
+/// None when the file cannot be read at all.
+fn large_or_binary_preview(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let binary = bytes.contains(&0);
+    let sanitized: String = String::from_utf8_lossy(&bytes)
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
+                '.'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Some(format!(
+        "Forge opened a read-only preview of this file.\nPath: {}\nSize: {} bytes\nKind: {}\n\n--- first {} bytes (lossy) ---\n{}",
+        path.display(),
+        metadata.len(),
+        if binary {
+            "binary"
+        } else {
+            "text larger than the editor limit"
+        },
+        bytes.len(),
+        sanitized
+    ))
+}
+
+/// Data-driven ghost-text recommendation for the Settings metrics section.
+/// Deliberately conservative: enabling by default needs both volume and a
+/// healthy acceptance rate in the recorded counters.
+fn ghost_recommendation(shown: u64, accepted: u64) -> &'static str {
+    if shown == 0 {
+        "Not enough data yet — enable ghost text (Agent panel) and write with it for a while; metrics persist across sessions."
+    } else if accepted >= 10 && (accepted as f64) / (shown as f64) >= 0.30 {
+        "Recorded usage supports trying ghost text on by default (at least 30% of shown suggestions accepted, 10+ accepts). Toggle it in the Agent panel to change the default for future sessions."
+    } else {
+        "Recorded usage suggests keeping ghost text opt-in for now (too few accepts, or acceptance below 30% of shown)."
+    }
+}
+
 /// Drafts worth offering for recovery: stored for this workspace and not
 /// already identical to what is on disk.
 fn recoverable_drafts(store: &DraftStore, workspace: &Workspace) -> Vec<Draft> {
@@ -6753,6 +6890,15 @@ mod tests {
         assert_eq!(theme_preference("system"), egui::ThemePreference::System);
         assert_eq!(theme_preference("bogus"), egui::ThemePreference::Dark);
         assert_eq!(theme_preference(""), egui::ThemePreference::Dark);
+    }
+
+    #[test]
+    fn ghost_recommendation_requires_volume_and_acceptance() {
+        assert!(ghost_recommendation(0, 0).starts_with("Not enough data"));
+        assert!(ghost_recommendation(5, 5).starts_with("Recorded usage suggests"));
+        assert!(ghost_recommendation(100, 20).starts_with("Recorded usage suggests"));
+        assert!(ghost_recommendation(100, 30).starts_with("Recorded usage supports"));
+        assert!(ghost_recommendation(9, 9).starts_with("Recorded usage suggests"));
     }
 
     #[test]

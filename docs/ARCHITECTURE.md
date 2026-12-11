@@ -167,7 +167,11 @@ Completed: Settings UI (font size, word-wrap toggle, Dark/Light/System theme wit
 
 The remaining implementation order is:
 
-1. Decide ghost-text default-on from recorded metrics (now persisted across sessions).
-2. Remaining P1 polish from RELEASE_READINESS (hosted/BYOK provider, minimap/bracket matching, larger-file handling, multi-server LSP).
+Completed: bracket-pair cursor highlighting (`document::matching_bracket`, naive `(){}[]` scan), 2 MiB editable read cap with read-only binary/large previews (`Document.read_only` save guards), and a data-driven ghost-text recommendation in Settings (volume + acceptance thresholds; opt-in until usage qualifies) (0.23).
+
+The remaining implementation order is:
+
+1. Hosted/BYOK provider option (local stays default).
+2. Minimap, split panes/multi-cursor, multi-server LSP for mixed-language workspaces.
 
 Two invariants apply throughout: asynchronous results must belong to the current document/task generation, and command approval remains separate from edit approval.

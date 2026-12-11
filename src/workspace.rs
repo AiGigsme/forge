@@ -14,7 +14,9 @@ use crate::{
     proposal::{EditBatch, EditProposal},
 };
 
-const MAX_READ_BYTES: u64 = 512 * 1024;
+/// Editor/tool read cap. Files above this (and binary files) open as
+/// read-only previews in the app instead of editable buffers (0.23).
+const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
 const MAX_TREE_NODES: usize = 2_000;
@@ -1158,6 +1160,21 @@ mod tests {
         assert!(listed.output.contains("main.rs"));
         workspace.set_indexing_allowed(true);
         assert!(workspace.indexing_allowed());
+    }
+
+    #[test]
+    fn read_file_allows_two_mib_and_rejects_larger() {
+        let (directory, workspace) = workspace();
+        // 600 KiB exceeds the old 512 KiB cap and must now read fine.
+        let medium = "a".repeat(600 * 1024);
+        fs::write(directory.path().join("medium.txt"), &medium).unwrap();
+        let read = workspace.read_file(&directory.path().join("medium.txt")).unwrap();
+        assert_eq!(read.len(), medium.len());
+
+        let huge = vec![b'a'; (2 * 1024 * 1024 + 1) as usize];
+        fs::write(directory.path().join("huge.txt"), &huge).unwrap();
+        let error = workspace.read_file(&directory.path().join("huge.txt")).unwrap_err();
+        assert!(error.contains("2048 KiB"), "{error}");
     }
 
     #[test]
