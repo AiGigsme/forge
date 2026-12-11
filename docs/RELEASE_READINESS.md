@@ -66,7 +66,7 @@ Honest v1 limits: **one server per workspace** (a mixed Rust+Python repo gets ru
 ## P1 — needed for daily comfort
 
 - Split panes; multi-cursor
-- Settings UI: font size, theme, keybindings reference, word-wrap toggle
+- Settings UI: font size, theme, keybindings reference, word-wrap toggle — ✅ 0.22 (persisted; theme-aware palettes; ghost metrics now persist too)
 - Hosted/BYOK provider option for users without a capable GPU (keeps local as default)
 - Minimap, bracket matching, larger/binary file handling beyond the 512 KiB cap
 - Ghost-text default-on decision from recorded metrics

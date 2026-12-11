@@ -5,6 +5,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::atomic_write;
 
+/// Cumulative ghost-text counters, persisted so the default-on decision
+/// can be made from recorded usage instead of a single session (0.22).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GhostMetrics {
+    pub requests: u64,
+    pub shown: u64,
+    pub accepted: u64,
+    pub dismissed: u64,
+    pub stale: u64,
+    pub last_latency_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSettings {
     pub workspace: Option<PathBuf>,
@@ -30,6 +42,17 @@ pub struct SessionSettings {
     pub completion_model: String,
     #[serde(default)]
     pub terminal_height: Option<f32>,
+    /// Editor font size in points (Settings UI).
+    #[serde(default)]
+    pub editor_font_size: Option<f32>,
+    /// Editor word wrap (default on when unset).
+    #[serde(default)]
+    pub word_wrap: Option<bool>,
+    /// Theme preference: "dark" | "light" | "system".
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub ghost_metrics: Option<GhostMetrics>,
 }
 
 fn default_true() -> bool {
@@ -51,6 +74,10 @@ impl Default for SessionSettings {
             completion_enabled: false,
             completion_model: String::new(),
             terminal_height: None,
+            editor_font_size: None,
+            word_wrap: None,
+            theme: None,
+            ghost_metrics: None,
         }
     }
 }
@@ -136,6 +163,17 @@ mod tests {
             completion_enabled: true,
             completion_model: "phi4-mini:latest".to_owned(),
             terminal_height: Some(260.0),
+            editor_font_size: Some(16.5),
+            word_wrap: Some(false),
+            theme: Some("light".to_owned()),
+            ghost_metrics: Some(GhostMetrics {
+                requests: 10,
+                shown: 4,
+                accepted: 2,
+                dismissed: 1,
+                stale: 5,
+                last_latency_ms: Some(320),
+            }),
         };
         settings.save_to(&path).unwrap();
         let loaded = SessionSettings::load_from(&path).unwrap();
@@ -146,6 +184,15 @@ mod tests {
         assert!(loaded.completion_enabled);
         assert_eq!(loaded.completion_model, "phi4-mini:latest");
         assert_eq!(loaded.terminal_height, Some(260.0));
+        assert_eq!(loaded.editor_font_size, Some(16.5));
+        assert_eq!(loaded.word_wrap, Some(false));
+        assert_eq!(loaded.theme.as_deref(), Some("light"));
+        let ghost = loaded.ghost_metrics.unwrap();
+        assert_eq!(
+            (ghost.requests, ghost.shown, ghost.accepted, ghost.dismissed, ghost.stale),
+            (10, 4, 2, 1, 5)
+        );
+        assert_eq!(ghost.last_latency_ms, Some(320));
     }
 
     #[test]

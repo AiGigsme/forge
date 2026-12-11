@@ -339,7 +339,7 @@ impl SyntaxState {
         Ok(())
     }
 
-    fn highlight(&self, text: &str) -> LayoutJob {
+    fn highlight(&self, text: &str, font_size: f32, dark: bool) -> LayoutJob {
         let mut job = LayoutJob::default();
         let mut spans = Vec::new();
         let mut cursor = QueryCursor::new();
@@ -348,7 +348,7 @@ impl SyntaxState {
         while let Some((query_match, capture_index)) = captures.next() {
             let capture = query_match.captures[*capture_index];
             let name = self.query.capture_names()[capture.index as usize];
-            let Some(color) = capture_color(name) else {
+            let Some(color) = capture_color(name, dark) else {
                 continue;
             };
             let range = capture.node.byte_range();
@@ -365,11 +365,11 @@ impl SyntaxState {
             if range.start < offset || range.end > text.len() {
                 continue;
             }
-            append_text(&mut job, &text[offset..range.start], plain_color());
-            append_text(&mut job, &text[range.clone()], color);
+            append_text(&mut job, &text[offset..range.start], plain_color(dark), font_size);
+            append_text(&mut job, &text[range.clone()], color, font_size);
             offset = range.end;
         }
-        append_text(&mut job, &text[offset..], plain_color());
+        append_text(&mut job, &text[offset..], plain_color(dark), font_size);
         job
     }
 }
@@ -390,6 +390,11 @@ pub struct Document {
     /// (not used by the editor-open path today). Compared at save time so
     /// external changes are never silently overwritten (Forge 0.17).
     disk_hash: Option<String>,
+    /// Editor font size in points (Settings, Forge 0.22); layout jobs are
+    /// rebuilt with it on change.
+    font_size: f32,
+    /// Syntax/plain palettes follow the app theme (dark default).
+    dark: bool,
 }
 
 /// Hex SHA-256 of `text` encoded as UTF-8 — the same bytes `atomic_write`
@@ -432,8 +437,8 @@ impl Document {
     pub fn new(path: PathBuf, text: String) -> Result<Self> {
         let syntax = SyntaxState::new(&path, &text)?;
         let layout = match &syntax {
-            Some(syntax) => syntax.highlight(&text),
-            None => plain_layout(&text),
+            Some(syntax) => syntax.highlight(&text, EDITOR_FONT_SIZE, true),
+            None => plain_layout(&text, EDITOR_FONT_SIZE, true),
         };
         let disk_hash = Some(text_hash(&text));
         Ok(Self {
@@ -448,6 +453,8 @@ impl Document {
             diagnostics_revision: 0,
             rendered_diagnostics_revision: 0,
             disk_hash,
+            font_size: EDITOR_FONT_SIZE,
+            dark: true,
         })
     }
 
@@ -474,6 +481,31 @@ impl Document {
 
     pub fn disk_hash(&self) -> Option<&str> {
         self.disk_hash.as_deref()
+    }
+
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    pub fn dark_mode(&self) -> bool {
+        self.dark
+    }
+
+    /// Change the editor font size; the next `refresh_syntax` rebuilds the
+    /// layout at the new size (forced via the rendered-revision sentinel).
+    pub fn set_font_size(&mut self, font_size: f32) {
+        if (font_size - self.font_size).abs() > f32::EPSILON {
+            self.font_size = font_size;
+            self.rendered_revision = u64::MAX;
+        }
+    }
+
+    /// Switch syntax/plain palettes between dark and light themes.
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        if dark != self.dark {
+            self.dark = dark;
+            self.rendered_revision = u64::MAX;
+        }
     }
 
     pub fn take_lsp_edits(&mut self) -> Vec<RecordedLspEdit> {
@@ -504,8 +536,8 @@ impl Document {
             None => {}
         }
         let base_layout = match &self.syntax {
-            Some(syntax) => syntax.highlight(self.buffer.text()),
-            None => plain_layout(self.buffer.text()),
+            Some(syntax) => syntax.highlight(self.buffer.text(), self.font_size, self.dark),
+            None => plain_layout(self.buffer.text(), self.font_size, self.dark),
         };
         self.layout = overlay_diagnostics(base_layout, &self.diagnostics);
         self.rendered_revision = self.buffer.revision();
@@ -678,7 +710,7 @@ fn overlay_diagnostics(mut job: LayoutJob, diagnostics: &[DiagnosticDecoration])
     job
 }
 
-fn append_text(job: &mut LayoutJob, text: &str, color: Color32) {
+fn append_text(job: &mut LayoutJob, text: &str, color: Color32, font_size: f32) {
     if text.is_empty() {
         return;
     }
@@ -686,45 +718,55 @@ fn append_text(job: &mut LayoutJob, text: &str, color: Color32) {
         text,
         0.0,
         TextFormat {
-            font_id: FontId::monospace(EDITOR_FONT_SIZE),
+            font_id: FontId::monospace(font_size),
             color,
             ..Default::default()
         },
     );
 }
 
-fn plain_layout(text: &str) -> LayoutJob {
+fn plain_layout(text: &str, font_size: f32, dark: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
-    append_text(&mut job, text, plain_color());
+    append_text(&mut job, text, plain_color(dark), font_size);
     job
 }
 
-fn plain_color() -> Color32 {
-    Color32::from_rgb(210, 214, 224)
+fn plain_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(210, 214, 224)
+    } else {
+        Color32::from_rgb(32, 36, 48)
+    }
 }
 
-fn capture_color(name: &str) -> Option<Color32> {
+fn capture_color(name: &str, dark: bool) -> Option<Color32> {
     let color = match name {
-        name if name.starts_with("keyword") => Color32::from_rgb(198, 120, 221),
+        name if name.starts_with("keyword") => {
+            if dark { Color32::from_rgb(198, 120, 221) } else { Color32::from_rgb(122, 31, 160) }
+        }
         name if name.starts_with("function") || name == "macro" => {
-            Color32::from_rgb(97, 175, 239)
+            if dark { Color32::from_rgb(97, 175, 239) } else { Color32::from_rgb(18, 92, 180) }
         }
         name if name.starts_with("type") || name == "namespace" => {
-            Color32::from_rgb(229, 192, 123)
+            if dark { Color32::from_rgb(229, 192, 123) } else { Color32::from_rgb(146, 96, 0) }
         }
         name if name.starts_with("string") || name == "char" => {
-            Color32::from_rgb(152, 195, 121)
+            if dark { Color32::from_rgb(152, 195, 121) } else { Color32::from_rgb(26, 110, 30) }
         }
-        name if name.starts_with("comment") => Color32::from_rgb(111, 125, 140),
+        name if name.starts_with("comment") => {
+            if dark { Color32::from_rgb(111, 125, 140) } else { Color32::from_rgb(105, 115, 130) }
+        }
         name if name.starts_with("constant") || name == "number" || name == "boolean" => {
-            Color32::from_rgb(209, 154, 102)
+            if dark { Color32::from_rgb(209, 154, 102) } else { Color32::from_rgb(166, 82, 0) }
         }
-        name if name.starts_with("attribute") => Color32::from_rgb(86, 182, 194),
+        name if name.starts_with("attribute") => {
+            if dark { Color32::from_rgb(86, 182, 194) } else { Color32::from_rgb(0, 110, 130) }
+        }
         name if name.starts_with("property") || name == "variable.parameter" => {
-            Color32::from_rgb(224, 108, 117)
+            if dark { Color32::from_rgb(224, 108, 117) } else { Color32::from_rgb(170, 30, 60) }
         }
         name if name.starts_with("operator") || name.starts_with("punctuation") => {
-            Color32::from_rgb(171, 178, 191)
+            if dark { Color32::from_rgb(171, 178, 191) } else { Color32::from_rgb(70, 80, 100) }
         }
         _ => return None,
     };
@@ -926,6 +968,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
         document.replace_all("copy v2\n");
         document.save_checked().unwrap();
+    }
+
+    #[test]
+    fn font_size_and_dark_mode_relayout_with_new_styling() {
+        let mut document =
+            Document::new(PathBuf::from("notes.txt"), "hello".to_owned()).unwrap();
+        document.set_font_size(20.0);
+        document.refresh_syntax().unwrap();
+        let section = &document.layout.sections[0];
+        assert!(
+            (section.format.font_id.size - 20.0).abs() < f32::EPSILON,
+            "expected 20pt, got {:?}",
+            section.format.font_id
+        );
+        assert_eq!(section.format.color, plain_color(true));
+
+        document.set_dark_mode(false);
+        document.refresh_syntax().unwrap();
+        let section = &document.layout.sections[0];
+        assert_eq!(section.format.color, plain_color(false));
+        assert!(document.font_size() == 20.0 && !document.dark_mode());
     }
 
     #[test]

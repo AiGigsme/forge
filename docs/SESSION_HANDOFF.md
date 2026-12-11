@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-10, Forge 0.21.0)
+## Current state (2026-12-10, Forge 0.22.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -83,6 +83,10 @@ living state files — update them after changes.
   routing + `languageId`s; Setup checks all three with install hints.
   Limits: mixed workspaces get one server; TS needs workspace
   `typescript@5` (`tsserver.js`; TS 7 dropped it). All P0s now addressed.
+- Settings UI (0.22): font size (10–22, live relayout), word-wrap toggle,
+  Dark/Light/System theme with matching editor palettes, keybindings
+  reference, and ghost-text metrics persisted across sessions (Settings
+  shows them + Reset). Ghost text remains opt-in pending the metrics call.
 
 ## Validation commands
 
@@ -107,11 +111,11 @@ cargo build --release
 
 ## Next P0 items (in order, from RELEASE_READINESS.md)
 
-1. Ghost-text default-on decision from metrics (counters are session-local
-   today — persist first if usage data is needed)
-2. P1 polish: settings UI, hosted/BYOK provider, minimap/bracket matching,
-   multi-server LSP (mixed-language workspaces), TS 7 support when
-   typescript-language-server grows it
+1. Ghost-text default-on decision from metrics (now persisted across
+   sessions — check Settings → Ghost Text Metrics after real usage)
+2. Remaining P1 polish: hosted/BYOK provider, minimap/bracket matching,
+   larger/binary file handling, multi-server LSP (mixed-language
+   workspaces), TS 7 support when typescript-language-server grows it
 
 ## Invariants not to break
 

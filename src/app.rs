@@ -37,7 +37,7 @@ use crate::{
     lsp::{DefinitionTarget, LspEvent, LspHandle},
     proposal::EditBatch,
     run::{RunConfig, RunConfigStore, RunEvent, RunHandle},
-    session::SessionSettings,
+    session::{GhostMetrics, SessionSettings},
     setup::{SetupChecks, SetupEvent, SetupHandle},
     task::{AgentTask, AgentTaskState},
     terminal::{TerminalEvent, TerminalHandle, default_shell},
@@ -57,6 +57,7 @@ enum CenterMode {
     Setup,
     Git,
     Run,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +85,7 @@ enum PaletteAction {
     ReplaceInFile,
     GotoLine,
     OpenRunPanel,
+    OpenSettings,
 }
 
 enum ChatEntry {
@@ -168,6 +170,8 @@ impl RunForm {
         })
     }
 }
+
+type GhostSnapshot = (u64, u64, u64, u64, u64, Option<u64>);
 
 struct SaveConflict {
     path: PathBuf,
@@ -360,6 +364,11 @@ pub struct ForgeApp {
     run_suppress_exit_status: bool,
     run_cols: u16,
     run_rows: u16,
+    editor_font_size: f32,
+    word_wrap: bool,
+    theme_setting: String,
+    theme_is_dark: bool,
+    persisted_ghost: GhostSnapshot,
 }
 
 impl ForgeApp {
@@ -378,8 +387,37 @@ impl ForgeApp {
         run: RunHandle,
         initial_file: Option<PathBuf>,
     ) -> Self {
-        configure_style(&cc.egui_ctx);
         let session_settings = SessionSettings::load();
+        let editor_font_size = session_settings
+            .as_ref()
+            .and_then(|settings| settings.editor_font_size)
+            .unwrap_or(14.0)
+            .clamp(10.0, 22.0);
+        let word_wrap = session_settings
+            .as_ref()
+            .and_then(|settings| settings.word_wrap)
+            .unwrap_or(true);
+        let theme_setting = session_settings
+            .as_ref()
+            .and_then(|settings| settings.theme.clone())
+            .unwrap_or_else(|| "dark".to_owned());
+        let theme_is_dark = configure_style(
+            &cc.egui_ctx,
+            theme_preference(&theme_setting),
+            editor_font_size,
+        );
+        let ghost_metrics = session_settings
+            .as_ref()
+            .and_then(|settings| settings.ghost_metrics.clone())
+            .unwrap_or_default();
+        let persisted_ghost: GhostSnapshot = (
+            ghost_metrics.requests,
+            ghost_metrics.shown,
+            ghost_metrics.accepted,
+            ghost_metrics.dismissed,
+            ghost_metrics.stale,
+            ghost_metrics.last_latency_ms,
+        );
         let mut config = AgentConfig::default();
         if let Some(settings) = &session_settings {
             if !settings.model.trim().is_empty() {
@@ -533,12 +571,12 @@ impl ForgeApp {
             ghost_inflight: None,
             completion_due: None,
             editor_focused: false,
-            ghost_requests: 0,
-            ghost_shown: 0,
-            ghost_accepted: 0,
-            ghost_dismissed: 0,
-            ghost_stale: 0,
-            ghost_last_latency_ms: None,
+            ghost_requests: ghost_metrics.requests,
+            ghost_shown: ghost_metrics.shown,
+            ghost_accepted: ghost_metrics.accepted,
+            ghost_dismissed: ghost_metrics.dismissed,
+            ghost_stale: ghost_metrics.stale,
+            ghost_last_latency_ms: ghost_metrics.last_latency_ms,
             analyzer_report: loaded_report,
             analyzer_status,
             setup_checks: None,
@@ -608,6 +646,11 @@ impl ForgeApp {
             run_suppress_exit_status: false,
             run_cols: 120,
             run_rows: 24,
+            editor_font_size,
+            word_wrap,
+            theme_setting,
+            theme_is_dark,
+            persisted_ghost,
         };
         app.catalog_loading = true;
         app.setup
@@ -661,9 +704,23 @@ impl ForgeApp {
             completion_enabled: self.completion_enabled,
             completion_model: self.completion_model.clone(),
             terminal_height: Some(self.terminal_height),
+            editor_font_size: Some(self.editor_font_size),
+            word_wrap: Some(self.word_wrap),
+            theme: Some(self.theme_setting.clone()),
+            ghost_metrics: Some(GhostMetrics {
+                requests: self.ghost_requests,
+                shown: self.ghost_shown,
+                accepted: self.ghost_accepted,
+                dismissed: self.ghost_dismissed,
+                stale: self.ghost_stale,
+                last_latency_ms: self.ghost_last_latency_ms,
+            }),
         };
         match settings.save() {
-            Ok(()) => self.session_dirty = false,
+            Ok(()) => {
+                self.session_dirty = false;
+                self.persisted_ghost = self.ghost_snapshot();
+            }
             Err(error) => self.status = format!("Could not save session: {error}"),
         }
     }
@@ -1388,6 +1445,35 @@ impl ForgeApp {
         }
     }
 
+    fn ghost_snapshot(&self) -> GhostSnapshot {
+        (
+            self.ghost_requests,
+            self.ghost_shown,
+            self.ghost_accepted,
+            self.ghost_dismissed,
+            self.ghost_stale,
+            self.ghost_last_latency_ms,
+        )
+    }
+
+    fn style_new_document(&self, document: &mut Document) {
+        document.set_font_size(self.editor_font_size);
+        document.set_dark_mode(self.theme_is_dark);
+    }
+
+    fn apply_editor_settings(&mut self, context: &Context) {
+        self.theme_is_dark = configure_style(
+            context,
+            theme_preference(&self.theme_setting),
+            self.editor_font_size,
+        );
+        for document in &mut self.documents {
+            document.set_font_size(self.editor_font_size);
+            document.set_dark_mode(self.theme_is_dark);
+        }
+        self.mark_session_dirty();
+    }
+
     fn record_navigation(&mut self) {
         let Some(current) = self.cursor_location.clone() else {
             return;
@@ -1540,6 +1626,9 @@ impl ForgeApp {
             PaletteAction::GotoLine => self.toggle_goto(),
             PaletteAction::OpenRunPanel => {
                 self.center_mode = CenterMode::Run;
+            }
+            PaletteAction::OpenSettings => {
+                self.center_mode = CenterMode::Settings;
             }
             PaletteAction::StopTask => {
                 self.agent.stop();
@@ -2567,10 +2656,11 @@ impl ForgeApp {
             .read_file(&resolved)
             .and_then(|text| Document::new(resolved.clone(), text).map_err(|error| error.to_string()))
         {
-            Ok(document) => {
+            Ok(mut document) => {
                 if record_history {
                     self.record_navigation();
                 }
+                self.style_new_document(&mut document);
                 self.documents.push(document);
                 self.active = Some(self.documents.len() - 1);
                 let document = &self.documents[self.active.expect("active document was just assigned")];
@@ -2781,7 +2871,8 @@ impl ForgeApp {
                     );
                 }
                 None => match Document::new(proposal.path.clone(), proposal.proposed.clone()) {
-                    Ok(document) => {
+                    Ok(mut document) => {
+                        self.style_new_document(&mut document);
                         self.documents.push(document);
                         self.active = Some(self.documents.len() - 1);
                         let document = &self.documents[self.active.expect("active document was just assigned")];
@@ -2899,6 +2990,9 @@ impl ForgeApp {
                 }
                 if ui.button("Run").clicked() {
                     self.center_mode = CenterMode::Run;
+                }
+                if ui.button("Settings").clicked() {
+                    self.center_mode = CenterMode::Settings;
                 }
                 if ui.button("Git").clicked() {
                     self.center_mode = CenterMode::Git;
@@ -3379,6 +3473,7 @@ impl ForgeApp {
                 ui.selectable_value(&mut self.center_mode, CenterMode::Analyzer, "Analyzer");
                 ui.selectable_value(&mut self.center_mode, CenterMode::Setup, "Setup");
                 ui.selectable_value(&mut self.center_mode, CenterMode::Run, "Run");
+                ui.selectable_value(&mut self.center_mode, CenterMode::Settings, "Settings");
                 if ui
                     .selectable_value(&mut self.center_mode, CenterMode::Git, "Git")
                     .clicked()
@@ -3397,6 +3492,7 @@ impl ForgeApp {
                 CenterMode::Analyzer => self.show_analyzer(ui),
                 CenterMode::Setup => self.show_setup(ui),
                 CenterMode::Run => self.show_run(ui),
+                CenterMode::Settings => self.show_settings(ui),
                 CenterMode::Git => self.show_git(ui),
             }
         });
@@ -3981,8 +4077,9 @@ impl ForgeApp {
         }
 
         let mut layout = document.layout().clone();
+        let word_wrap = self.word_wrap;
         let mut layouter = |ui: &egui::Ui, _text: &dyn egui::TextBuffer, wrap_width: f32| {
-            layout.wrap.max_width = wrap_width;
+            layout.wrap.max_width = wrap_max_width(word_wrap, wrap_width);
             ui.fonts_mut(|fonts| fonts.layout_job(layout.clone()))
         };
         let editor_size = ui.available_size();
@@ -4088,7 +4185,7 @@ impl ForgeApp {
                             egui::pos2(origin.x, origin.y + cursor_rect.height() * index as f32),
                             egui::Align2::LEFT_TOP,
                             line,
-                            FontId::monospace(14.0),
+                            FontId::monospace(document.font_size()),
                             Color32::from_rgb(130, 138, 155),
                         );
                     }
@@ -5608,6 +5705,134 @@ impl ForgeApp {
         }
     }
 
+    fn show_settings(&mut self, ui: &mut egui::Ui) {
+        const KEYBINDINGS: &[(&str, &str)] = &[
+            ("Save file", "⌘S"),
+            ("Quick open", "⌘P"),
+            ("Command palette", "⌘⇧P"),
+            ("Global search", "⌘⇧F"),
+            ("Find in file", "⌘F"),
+            ("Replace in file", "⌘H"),
+            ("Go to line", "⌘G"),
+            ("Toggle terminal", "⌘`"),
+            ("Send agent prompt", "⌘↵"),
+            ("Go to definition (language server)", "F12"),
+            ("Request completion", "Ctrl-Space"),
+            ("Navigate back / forward", "Alt+← / Alt+→"),
+            ("Accept ghost text / word", "Tab / ⌘→"),
+            ("Dismiss ghost text / close find bar", "Esc"),
+            ("Next / previous find match", "Enter / Shift+Enter"),
+        ];
+
+        ui.heading("Settings");
+        ui.add_space(6.0);
+
+        ui.heading("Editor");
+        let mut font_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Font size");
+            let font_label = format!("{:.0} pt", self.editor_font_size);
+            let response = ui.add(
+                egui::Slider::new(&mut self.editor_font_size, 10.0..=22.0).text(font_label),
+            );
+            font_changed = response.changed();
+        });
+        if font_changed {
+            let context = ui.ctx().clone();
+            self.apply_editor_settings(&context);
+        }
+        if ui.checkbox(&mut self.word_wrap, "Word wrap").changed() {
+            self.mark_session_dirty();
+        }
+        ui.add_space(4.0);
+
+        ui.heading("Appearance");
+        let mut theme_choice: Option<&str> = None;
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.theme_setting == "dark", "Dark")
+                .clicked()
+            {
+                theme_choice = Some("dark");
+            }
+            if ui
+                .selectable_label(self.theme_setting == "light", "Light")
+                .clicked()
+            {
+                theme_choice = Some("light");
+            }
+            if ui
+                .selectable_label(self.theme_setting == "system", "System")
+                .clicked()
+            {
+                theme_choice = Some("system");
+            }
+        });
+        if let Some(choice) = theme_choice {
+            self.theme_setting = choice.to_owned();
+            let context = ui.ctx().clone();
+            self.apply_editor_settings(&context);
+        }
+        ui.label(
+            RichText::new("System resolves when applied — reopen Settings after an OS theme change to refresh editor colors.")
+                .small()
+                .color(Color32::from_rgb(145, 155, 175)),
+        );
+        ui.add_space(4.0);
+
+        ui.heading("Ghost Text Metrics");
+        ui.label(format!("Requests: {}", self.ghost_requests));
+        ui.label(format!("Shown: {}", self.ghost_shown));
+        ui.label(format!(
+            "Accepted: {}{}",
+            self.ghost_accepted,
+            if self.ghost_shown > 0 {
+                format!(
+                    " ({:.0}% of shown)",
+                    100.0 * self.ghost_accepted as f64 / self.ghost_shown as f64
+                )
+            } else {
+                String::new()
+            }
+        ));
+        ui.label(format!("Dismissed: {}", self.ghost_dismissed));
+        ui.label(format!("Stale discarded: {}", self.ghost_stale));
+        ui.label(format!(
+            "Last latency: {}",
+            self.ghost_last_latency_ms
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| "—".to_owned())
+        ));
+        ui.label(
+            RichText::new("Counters persist across sessions. Ghost text stays opt-in until recorded metrics justify default-on.")
+                .small()
+                .color(Color32::from_rgb(145, 155, 175)),
+        );
+        if ui.small_button("Reset metrics").clicked() {
+            self.ghost_requests = 0;
+            self.ghost_shown = 0;
+            self.ghost_accepted = 0;
+            self.ghost_dismissed = 0;
+            self.ghost_stale = 0;
+            self.ghost_last_latency_ms = None;
+            self.mark_session_dirty();
+        }
+        ui.add_space(4.0);
+
+        ui.heading("Keybindings");
+        ui.label(
+            RichText::new("Reference only — remapping is not supported yet.")
+                .small()
+                .color(Color32::from_rgb(145, 155, 175)),
+        );
+        for (action, keys) in KEYBINDINGS {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(*keys).monospace().strong());
+                ui.label(*action);
+            });
+        }
+    }
+
     fn show_terminal_panel(&mut self, ui: &mut egui::Ui) {
         if !self.terminal_open {
             return;
@@ -5831,6 +6056,7 @@ impl ForgeApp {
             ("Replace in File", PaletteAction::ReplaceInFile),
             ("Go to Line", PaletteAction::GotoLine),
             ("Open Run Panel", PaletteAction::OpenRunPanel),
+            ("Open Settings", PaletteAction::OpenSettings),
         ];
         let mut selected = None;
         let mut submit = false;
@@ -6309,6 +6535,9 @@ impl eframe::App for ForgeApp {
             }
         }
         self.maybe_restart_lsp();
+        if self.ghost_snapshot() != self.persisted_ghost {
+            self.mark_session_dirty();
+        }
         if self.session_dirty {
             self.save_session();
         }
@@ -6518,6 +6747,21 @@ mod tests {
     }
 
     #[test]
+    fn theme_preference_maps_setting_strings() {
+        assert_eq!(theme_preference("dark"), egui::ThemePreference::Dark);
+        assert_eq!(theme_preference("light"), egui::ThemePreference::Light);
+        assert_eq!(theme_preference("system"), egui::ThemePreference::System);
+        assert_eq!(theme_preference("bogus"), egui::ThemePreference::Dark);
+        assert_eq!(theme_preference(""), egui::ThemePreference::Dark);
+    }
+
+    #[test]
+    fn wrap_max_width_respects_toggle() {
+        assert_eq!(wrap_max_width(true, 800.0), 800.0);
+        assert_eq!(wrap_max_width(false, 800.0), f32::INFINITY);
+    }
+
+    #[test]
     fn editor_batch_io_preserves_external_disk_change_when_buffer_matches_base() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
@@ -6646,18 +6890,50 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
     Some(score - (candidate_chars.len() as i64 / 16))
 }
 
-fn configure_style(context: &Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(22, 25, 32);
-    visuals.window_fill = Color32::from_rgb(22, 25, 32);
-    visuals.extreme_bg_color = Color32::from_rgb(16, 18, 24);
-    visuals.selection.bg_fill = Color32::from_rgb(45, 75, 110);
+/// Returns whether the resolved theme is dark.
+fn configure_style(
+    context: &Context,
+    preference: egui::ThemePreference,
+    mono_size: f32,
+) -> bool {
+    context.set_theme(preference);
+    let dark = context.theme() != egui::Theme::Light;
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    if dark {
+        visuals.panel_fill = Color32::from_rgb(22, 25, 32);
+        visuals.window_fill = Color32::from_rgb(22, 25, 32);
+        visuals.extreme_bg_color = Color32::from_rgb(16, 18, 24);
+        visuals.selection.bg_fill = Color32::from_rgb(45, 75, 110);
+    } else {
+        visuals.selection.bg_fill = Color32::from_rgb(120, 160, 220);
+    }
     context.set_visuals(visuals);
 
     context.all_styles_mut(|style| {
         style
             .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(14.0));
+            .insert(TextStyle::Monospace, FontId::monospace(mono_size));
         style.spacing.item_spacing = egui::vec2(7.0, 6.0);
     });
+    dark
+}
+
+fn theme_preference(setting: &str) -> egui::ThemePreference {
+    match setting {
+        "light" => egui::ThemePreference::Light,
+        "system" => egui::ThemePreference::System,
+        _ => egui::ThemePreference::Dark,
+    }
+}
+
+fn wrap_max_width(word_wrap: bool, available: f32) -> f32 {
+    if word_wrap {
+        available
+    } else {
+        f32::INFINITY
+    }
 }
