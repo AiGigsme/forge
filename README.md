@@ -188,8 +188,12 @@ Remaining adoption blockers are tracked in [docs/RELEASE_READINESS.md](docs/RELE
 These are extension points, not hidden stubs presented as finished features:
 
 - Additional tree-sitter language grammars beyond Rust/Python/JavaScript/TypeScript/TSX/JSON
-- Multi-cursor editing and minimap
+- Multi-cursor editing (needs a custom editor widget; egui `TextEdit` is single-cursor)
 - General shell/terminal access and a true OS-level command sandbox
 - Packaged `.app` bundle and automatic updates
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and recommended next milestones.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Contributions are accepted under the same license.
