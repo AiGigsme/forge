@@ -605,14 +605,19 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("fake-cargo.sh");
+        let pid_file = directory.path().join("grandchild.pid");
+        // Portable grandchild: plain `sleep` holding the inherited stdout
+        // pipe (the previous `exec -a` argv0 trick only works in bash,
+        // not dash — Ubuntu's /bin/sh — where the grandchild died at once).
         std::fs::write(
             &script,
-            "#!/bin/sh\n/bin/sh -c 'exec -a forge_grandchild_marker sleep 63' &\nexit 0\n",
+            "#!/bin/sh\nsleep 63 &\necho $! > \"$1\"\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut child = Command::new("/bin/sh")
             .arg(&script)
+            .arg(&pid_file)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -639,16 +644,15 @@ mod tests {
         assert_eq!(output.outcome, CommandOutcome::TimedOut);
         assert!(output.duration < Duration::from_secs(5));
 
-        let found = std::process::Command::new("pgrep")
-            .args(["-f", "forge_grandchild_marker"])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-        if found {
-            let _ = std::process::Command::new("pkill")
-                .args(["-f", "forge_grandchild_marker"])
-                .status();
+        let pid_text = std::fs::read_to_string(&pid_file).unwrap();
+        let pid: i32 = pid_text.trim().parse().unwrap();
+        // SAFETY: pid came from our own just-spawned script's $! record.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
         }
-        assert!(!found, "grandchild holding stdout survived command timeout");
+        assert!(!alive, "grandchild holding stdout survived command timeout");
     }
 }

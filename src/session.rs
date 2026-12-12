@@ -141,9 +141,9 @@ impl SessionSettings {
     /// workspace is pathological), so fall back to the home directory in
     /// that case.
     pub fn fallback_workspace_dir(cwd: &Path, home: Option<&Path>) -> PathBuf {
-        if cwd == Path::new("/") {
+        if cwd.parent().is_none() {
             if let Some(home) = home {
-                if !home.as_os_str().is_empty() && home != Path::new("/") {
+                if !home.as_os_str().is_empty() && home.parent().is_some() {
                     return home.to_path_buf();
                 }
             }

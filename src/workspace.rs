@@ -121,7 +121,7 @@ impl Workspace {
         if !root.is_dir() {
             return Err(format!("workspace is not a directory: {}", root.display()));
         }
-        if root == Path::new("/") {
+        if root.parent().is_none() {
             // Walking the filesystem root as a workspace is pathological
             // (the ignore crate's walker panics on a `/` walk root, and the
             // tree is meaningless). Direct users to a project folder.

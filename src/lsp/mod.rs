@@ -1356,7 +1356,7 @@ mod tests {
     #[test]
     fn handles_definition_hover_and_completion_shapes() {
         let location = Location {
-            uri: Url::from_file_path("/tmp/main.rs")
+            uri: Url::from_file_path(std::env::temp_dir().join("main.rs"))
                 .unwrap()
                 .as_str()
                 .parse()

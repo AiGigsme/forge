@@ -534,14 +534,21 @@ fn validate_path(path: &str) -> Result<(), String> {
     // flag-shaped. (Paths containing glob characters stay usable because
     // of the literal pathspec prefix.)
     let candidate = Path::new(path);
-    if candidate.is_absolute() {
+    // `is_absolute` misses root-relative forms on Windows ("/x", "\x") and
+    // drive-relative forms ("C:x" parses with a Prefix component below).
+    if candidate.is_absolute() || path.starts_with('/') || path.starts_with('\\') {
         return Err(format!("path must be relative to the repository: {path}"));
     }
     if path.starts_with('-') || path.starts_with(':') {
         return Err(format!("refusing suspicious path: {path}"));
     }
     for component in candidate.components() {
-        if matches!(component, std::path::Component::ParentDir) {
+        if matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
             return Err(format!("path escapes the repository: {path}"));
         }
     }

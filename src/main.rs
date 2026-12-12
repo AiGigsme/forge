@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     let root = arguments.next().map(PathBuf::from).unwrap_or_else(|| {
         SessionSettings::load()
             .and_then(|settings| settings.workspace)
-            .filter(|workspace| workspace.is_dir() && workspace.as_path() != Path::new("/"))
+            .filter(|workspace| workspace.is_dir() && workspace.parent().is_some())
             .unwrap_or_else(|| {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
