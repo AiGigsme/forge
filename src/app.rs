@@ -21,8 +21,8 @@ use crate::{
         ProviderKind,
     },
     analyzer::{
-        AnalysisReport, AnalyzerEvent, AnalyzerHandle, AnalyzerStore, Severity, SummaryConfig,
-        SummaryHandle,
+        AnalysisReport, AnalyzerEvent, AnalyzerHandle, AnalyzerStore, FindingTrend, Severity,
+        SummaryConfig, SummaryHandle, trend_between,
     },
     batch::{BatchIo, apply_batch},
     checkpoint::{CheckpointStore, CheckpointSummary},
@@ -321,6 +321,7 @@ pub struct ForgeApp {
     summary: SummaryHandle,
     summary_status: String,
     analyzer_report: Option<AnalysisReport>,
+    analyzer_trend: Option<FindingTrend>,
     analyzer_status: String,
     setup: SetupHandle,
     setup_checks: Option<SetupChecks>,
@@ -522,6 +523,13 @@ impl ForgeApp {
         let checkpoints = checkpoint_store.list(&workspace);
         let analyzer_store = AnalyzerStore::new();
         let loaded_report = analyzer_store.load_latest(&workspace);
+        let analyzer_trend = match (
+            analyzer_store.load_previous(&workspace),
+            &loaded_report,
+        ) {
+            (Some(previous), Some(current)) => Some(trend_between(&previous, current)),
+            _ => None,
+        };
         let analyzer_status = loaded_report
             .as_ref()
             .map(|report| format!("Saved snapshot • {}", report.generated_label))
@@ -628,6 +636,7 @@ impl ForgeApp {
             ghost_dismissed: ghost_metrics.dismissed,
             ghost_stale: ghost_metrics.stale,
             ghost_last_latency_ms: ghost_metrics.last_latency_ms,
+            analyzer_trend,
             analyzer_report: loaded_report,
             analyzer_status,
             setup_checks: None,
@@ -2864,6 +2873,15 @@ impl ForgeApp {
                     self.terminal_status.clear();
                     self.analyzer.stop();
                     self.analyzer_report = self.analyzer_store.load_latest(&workspace);
+                    self.analyzer_trend = match (
+                        self.analyzer_store.load_previous(&workspace),
+                        &self.analyzer_report,
+                    ) {
+                        (Some(previous), Some(current)) => {
+                            Some(trend_between(&previous, current))
+                        }
+                        _ => None,
+                    };
                     self.analyzer_status = self
                         .analyzer_report
                         .as_ref()
@@ -4577,6 +4595,10 @@ impl ForgeApp {
                 }
                 AnalyzerEvent::Done(report) => {
                     self.analyzer.note_finished();
+                    self.analyzer_trend = self
+                        .analyzer_report
+                        .as_ref()
+                        .map(|previous| trend_between(previous, &report));
                     let save_error = self.analyzer_store.save(&report).err();
                     self.analyzer_status = format!("Ready • {}", report.generated_label);
                     if let Some(error) = save_error {
@@ -4699,6 +4721,27 @@ impl ForgeApp {
             ui.heading("What's good");
             for positive in &report.positives {
                 ui.label(format!("✓ {positive}"));
+            }
+            ui.add_space(6.0);
+        }
+
+        if let Some(trend) = &self.analyzer_trend {
+            ui.heading("Trend vs previous report");
+            ui.label(format!(
+                "Previous: {} • {} new • {} fixed • {} persistent",
+                trend.previous_label, trend.new_count, trend.fixed_count, trend.persistent_count
+            ));
+            for item in trend.new.iter().take(8) {
+                ui.label(RichText::new(format!("+ {item}")).color(Color32::from_rgb(230, 140, 120)));
+            }
+            if trend.new.len() > 8 {
+                ui.label(format!("…and {} more new", trend.new.len() - 8));
+            }
+            for item in trend.fixed.iter().take(8) {
+                ui.label(RichText::new(format!("✓ {item}")).color(Color32::from_rgb(120, 220, 150)));
+            }
+            if trend.fixed.len() > 8 {
+                ui.label(format!("…and {} more fixed", trend.fixed.len() - 8));
             }
             ui.add_space(6.0);
         }

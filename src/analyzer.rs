@@ -140,6 +140,81 @@ pub struct AnalysisReport {
     pub migration: MigrationAssessment,
 }
 
+/// Diff between two consecutive reports (trend history, Forge 0.27).
+/// Findings are matched by a stable key (category + path + title), not
+/// their per-run sequential ids: lines are deliberately excluded so a
+/// finding that merely moved within its file counts as persistent.
+#[derive(Clone, Debug, Default)]
+pub struct FindingTrend {
+    pub previous_label: String,
+    pub current_label: String,
+    pub new: Vec<String>,
+    pub fixed: Vec<String>,
+    pub persistent_count: usize,
+    pub new_count: usize,
+    pub fixed_count: usize,
+}
+
+fn finding_key(finding: &Finding) -> String {
+    format!(
+        "{}|{}|{}",
+        finding.category,
+        finding.path.as_deref().unwrap_or(""),
+        finding.title
+    )
+}
+
+fn finding_label(finding: &Finding) -> String {
+    match &finding.path {
+        Some(path) => format!("{}: {} ({path})", finding.category, finding.title),
+        None => format!("{}: {}", finding.category, finding.title),
+    }
+}
+
+pub fn trend_between(previous: &AnalysisReport, current: &AnalysisReport) -> FindingTrend {
+    use std::collections::BTreeMap;
+    let count_by_key = |findings: &[Finding]| {
+        let mut map: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        for finding in findings {
+            let entry = map
+                .entry(finding_key(finding))
+                .or_insert_with(|| (0, finding_label(finding)));
+            entry.0 += 1;
+        }
+        map
+    };
+    let previous_counts = count_by_key(&previous.findings);
+    let current_counts = count_by_key(&current.findings);
+    let mut trend = FindingTrend {
+        previous_label: previous.generated_label.clone(),
+        current_label: current.generated_label.clone(),
+        ..Default::default()
+    };
+    for (key, (current_count, label)) in &current_counts {
+        let previous_count = previous_counts.get(key).map(|(count, _)| *count).unwrap_or(0);
+        if *current_count > previous_count {
+            let added = current_count - previous_count;
+            trend.new_count += added;
+            for _ in 0..added {
+                trend.new.push(label.clone());
+            }
+        } else {
+            trend.persistent_count += *current_count;
+        }
+    }
+    for (key, (previous_count, label)) in &previous_counts {
+        let current_count = current_counts.get(key).map(|(count, _)| *count).unwrap_or(0);
+        if *previous_count > current_count {
+            let removed = previous_count - current_count;
+            trend.fixed_count += removed;
+            for _ in 0..removed {
+                trend.fixed.push(label.clone());
+            }
+        }
+    }
+    trend
+}
+
 #[derive(Debug)]
 pub enum AnalyzerEvent {
     Progress(String),
@@ -1130,6 +1205,11 @@ impl AnalyzerStore {
             .unwrap_or_else(|_| report.workspace.clone());
         let directory = self.workspace_dir(&workspace, true)?;
         let path = directory.join("latest.json");
+        // Rotate the current latest into previous.json for trend diffs
+        // (best-effort: a failed rotation must not lose the new report).
+        if path.is_file() {
+            let _ = fs::copy(&path, directory.join("previous.json"));
+        }
         let text = serde_json::to_string_pretty(report)
             .map_err(|error| format!("failed to encode analysis report: {error}"))?;
         #[cfg(unix)]
@@ -1155,9 +1235,18 @@ impl AnalyzerStore {
     }
 
     pub fn load_latest(&self, workspace: &Workspace) -> Option<AnalysisReport> {
+        self.load_report(workspace, "latest.json")
+    }
+
+    /// The report superseded by the current latest (trend baseline).
+    pub fn load_previous(&self, workspace: &Workspace) -> Option<AnalysisReport> {
+        self.load_report(workspace, "previous.json")
+    }
+
+    fn load_report(&self, workspace: &Workspace, file_name: &str) -> Option<AnalysisReport> {
         let root = workspace.root().canonicalize().ok()?;
         let directory = self.workspace_dir(&root, false).ok()?;
-        let path = directory.join("latest.json");
+        let path = directory.join(file_name);
         if fs::symlink_metadata(&path).ok()?.file_type().is_symlink() {
             return None;
         }
@@ -1500,6 +1589,96 @@ mod tests {
         assert!(cleaned.contains(&valid_id));
         assert!(!cleaned.contains("[F-123abc]"));
         assert!(cleaned.contains("removed unverified"));
+    }
+
+    fn finding(id: &str, category: &str, title: &str, path: Option<&str>) -> Finding {
+        Finding {
+            id: id.to_owned(),
+            severity: Severity::Warning,
+            category: category.to_owned(),
+            title: title.to_owned(),
+            detail: String::new(),
+            path: path.map(str::to_owned),
+            line: None,
+            column: None,
+            evidence: None,
+        }
+    }
+
+    fn report_with(findings: Vec<Finding>, label: &str) -> AnalysisReport {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(directory.path()).unwrap();
+        let diagnostics = DiagnosticStore::shared();
+        let mut report =
+            analyze_workspace(&workspace, &diagnostics, &|_| {}, &AtomicBool::new(false)).unwrap();
+        std::mem::forget(directory);
+        report.findings = findings;
+        report.generated_label = label.to_owned();
+        report
+    }
+
+    #[test]
+    fn trend_between_counts_new_fixed_and_persistent() {
+        let previous = report_with(
+            vec![
+                finding("F-1", "todo", "Resolve TODO", Some("src/a.rs")),
+                finding("F-2", "risk", "Long function", Some("src/a.rs")),
+                finding("F-3", "risk", "Long function", Some("src/a.rs")),
+            ],
+            "prev",
+        );
+        let current = report_with(
+            vec![
+                finding("F-9", "risk", "Long function", Some("src/a.rs")),
+                finding("F-8", "parse", "Parse error", Some("src/b.rs")),
+            ],
+            "curr",
+        );
+        let trend = trend_between(&previous, &current);
+        // One of the two identical "Long function" findings persists, the
+        // other is fixed; TODO fixed; parse error is new. Per-run ids
+        // (F-9 vs F-2/F-3) intentionally differ and must not matter.
+        assert_eq!(trend.persistent_count, 1);
+        assert_eq!(trend.fixed_count, 2);
+        assert_eq!(trend.new_count, 1);
+        assert!(trend.new[0].contains("Parse error"), "{:?}", trend.new);
+        assert!(trend.fixed.iter().any(|f| f.contains("Resolve TODO")));
+        assert_eq!(trend.previous_label, "prev");
+        assert_eq!(trend.current_label, "curr");
+    }
+
+    #[test]
+    fn store_rotates_previous_on_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() { /* TODO: improve */ }\n").unwrap();
+        let workspace = Workspace::new(&root).unwrap();
+        let diagnostics = DiagnosticStore::shared();
+        let store = AnalyzerStore::with_root(directory.path().join("analyzer-store"));
+
+        let first =
+            analyze_workspace(&workspace, &diagnostics, &|_| {}, &AtomicBool::new(false)).unwrap();
+        store.save(&first).unwrap();
+        assert!(store.load_previous(&workspace).is_none());
+
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let second =
+            analyze_workspace(&workspace, &diagnostics, &|_| {}, &AtomicBool::new(false)).unwrap();
+        store.save(&second).unwrap();
+        assert_eq!(
+            store.load_latest(&workspace).unwrap().aggregate_hash,
+            second.aggregate_hash
+        );
+        assert_eq!(
+            store.load_previous(&workspace).unwrap().aggregate_hash,
+            first.aggregate_hash
+        );
+        let trend = trend_between(
+            &store.load_previous(&workspace).unwrap(),
+            &store.load_latest(&workspace).unwrap(),
+        );
+        assert!(trend.fixed_count >= 1, "TODO finding should be fixed: {trend:?}");
     }
 
     #[test]
