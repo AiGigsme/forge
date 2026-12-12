@@ -450,6 +450,12 @@ async fn run_child(
         if termination_deadline.is_some_and(|deadline| now >= deadline) {
             stdout_truncated |= !stdout_done;
             stderr_truncated |= !stderr_done;
+            // Last chance to reap a descendant still holding the pipes
+            // (the EOF path above signals again too; a grandchild that
+            // ignored the first group signal gets this one).
+            if let Some(pid) = child_pid {
+                signal_process_group(pid);
+            }
             break;
         }
 
@@ -647,7 +653,16 @@ mod tests {
         let pid_text = std::fs::read_to_string(&pid_file).unwrap();
         let pid: i32 = pid_text.trim().parse().unwrap();
         // SAFETY: pid came from our own just-spawned script's $! record.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        // A zombie still answers kill(pid, 0) but is dead for our purposes
+        // (it holds no pipes); treat Linux state Z as reaped.
+        #[cfg(target_os = "linux")]
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit(')').next().map(|rest| rest.trim_start().starts_with('Z')))
+            .unwrap_or(false);
+        #[cfg(not(target_os = "linux"))]
+        let zombie = false;
+        let alive = unsafe { libc::kill(pid, 0) } == 0 && !zombie;
         if alive {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
