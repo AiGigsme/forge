@@ -111,6 +111,14 @@ living state files — update them after changes.
 - Panel toggles (0.27): Explorer/Agent panels hide via toolbar toggles,
   ⌘B / ⌘⇧B, or palette; visibility persisted. Ghost text remains OFF
   by default (user decision 2026-12-11; metrics stay empty until enabled).
+- Analyzer trend history + MCP client (0.27): reports rotate
+  latest→previous on save; Analyzer shows new/fixed/persistent vs the
+  previous report (stable category+path+title keys). Generic stdio MCP
+  client (`src/mcp.rs`): user-configured servers in app-data only,
+  trust-gated (empty list when untrusted), tools namespaced/bounded;
+  REA preset (npx rea-agents@7.0.0 mcp) live-verified listing 274 tools
+  (needs Node 22/24/26 — this machine's default Node 25 is rejected by
+  REA; node@24 keg-only was installed to verify).
 - GitHub repo made public 2026-12-11 (was private since 0.20.0).
 
 ## Validation commands
@@ -133,6 +141,8 @@ cargo test --test file_operations_integration -- --ignored
 cargo test --test run_integration -- --ignored
 cargo test --test polyglot_lsp_integration -- --ignored
 cargo test --test hosted_provider_integration -- --ignored
+cargo test --test mcp_integration -- --ignored
+FORGE_TEST_REA_MCP=1 cargo test --test mcp_integration rea_mcp -- --ignored
 cargo build --release
 ./scripts/make_app.sh --zip
 ```

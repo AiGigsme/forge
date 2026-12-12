@@ -25,6 +25,7 @@ fn hosted_agent_lists_files_via_openai_compatible_api() {
         model: std::env::var("FORGE_HOSTED_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned()),
         provider: ProviderKind::OpenAiCompatible,
         api_key,
+        mcp_servers: Vec::new(),
     };
     let mut agent = AgentHandle::new().unwrap();
     let messages = vec![serde_json::json!({

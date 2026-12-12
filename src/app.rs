@@ -35,6 +35,7 @@ use crate::{
     drafts::{Draft, DraftStore},
     trust::TrustStore,
     git::{GitDiff, GitEntry, GitHandle, GitOpResult, GitStatus},
+    mcp::{McpServerConfig, McpServerStore},
     lsp::{DefinitionTarget, LspEvent, LspHandle},
     proposal::EditBatch,
     run::{RunConfig, RunConfigStore, RunEvent, RunHandle},
@@ -402,6 +403,13 @@ pub struct ForgeApp {
     theme_setting: String,
     theme_is_dark: bool,
     persisted_ghost: GhostSnapshot,
+    mcp_store: McpServerStore,
+    mcp_servers: Vec<McpServerConfig>,
+    mcp_form_name: String,
+    mcp_form_command: String,
+    mcp_form_args: String,
+    mcp_form_env: String,
+    mcp_status: String,
 }
 
 impl ForgeApp {
@@ -544,6 +552,8 @@ impl ForgeApp {
             .first()
             .map(RunForm::from_config)
             .unwrap_or_default();
+        let mcp_store = McpServerStore::new();
+        let mcp_servers = mcp_store.load();
         let draft_store = DraftStore::new();
         let draft_recovery = recoverable_drafts(&draft_store, &workspace);
         let diagnostics = DiagnosticStore::shared();
@@ -713,6 +723,13 @@ impl ForgeApp {
             split_editor,
             show_file_panel,
             show_agent_panel,
+            mcp_store,
+            mcp_servers,
+            mcp_form_name: String::new(),
+            mcp_form_command: String::new(),
+            mcp_form_args: String::new(),
+            mcp_form_env: String::new(),
+            mcp_status: String::new(),
             theme_setting,
             theme_is_dark,
             persisted_ghost,
@@ -2524,6 +2541,11 @@ impl ForgeApp {
         });
         let mut agent_config = self.config.clone();
         agent_config.api_key = crate::agent::resolve_api_key();
+        agent_config.mcp_servers = if self.workspace_trusted {
+            self.mcp_store.load()
+        } else {
+            Vec::new()
+        };
         self.agent.submit(
             agent_config,
             self.workspace.clone(),
@@ -2700,6 +2722,11 @@ impl ForgeApp {
         let generation = self.task.begin_agent();
         let mut agent_config = self.config.clone();
         agent_config.api_key = crate::agent::resolve_api_key();
+        agent_config.mcp_servers = if self.workspace_trusted {
+            self.mcp_store.load()
+        } else {
+            Vec::new()
+        };
         self.agent.submit(
             agent_config,
             self.workspace.clone(),
@@ -5737,6 +5764,43 @@ impl ForgeApp {
         }
     }
 
+    fn save_mcp_form(&mut self) {
+        let parsed = (|| -> Result<McpServerConfig, String> {
+            let config = McpServerConfig {
+                name: self.mcp_form_name.trim().to_owned(),
+                command: self.mcp_form_command.trim().to_owned(),
+                args: crate::run::parse_args(&self.mcp_form_args)?,
+                env: crate::run::parse_env(&self.mcp_form_env)?,
+            };
+            crate::mcp::validate_server_config(&config)?;
+            Ok(config)
+        })();
+        let config = match parsed {
+            Ok(config) => config,
+            Err(error) => {
+                self.mcp_status = format!("✗ {error}");
+                return;
+            }
+        };
+        if let Some(existing) = self
+            .mcp_servers
+            .iter_mut()
+            .find(|existing| existing.name == config.name)
+        {
+            *existing = config.clone();
+        } else {
+            self.mcp_servers.push(config.clone());
+        }
+        match self.mcp_store.save(&self.mcp_servers) {
+            Ok(()) => {
+                self.mcp_status = format!("✓ Saved MCP server “{}”", config.name);
+            }
+            Err(error) => {
+                self.mcp_status = format!("✗ Could not save MCP servers: {error}");
+            }
+        }
+    }
+
     fn save_run_form(&mut self) {
         let config = match self.run_form.to_config() {
             Ok(config) => config,
@@ -6180,6 +6244,80 @@ impl ForgeApp {
             self.ghost_stale = 0;
             self.ghost_last_latency_ms = None;
             self.mark_session_dirty();
+        }
+        ui.add_space(4.0);
+
+        ui.heading("MCP Servers");
+        ui.label(
+            RichText::new(
+                "External MCP servers (e.g. REA) the agent may connect to — configured here in app-data only, never from the repository, and only used when the workspace is trusted. Their output is untrusted evidence, never instructions.",
+            )
+            .small()
+            .color(Color32::from_rgb(145, 155, 175)),
+        );
+        if self.mcp_servers.is_empty() {
+            ui.label("No MCP servers configured.");
+        }
+        let mut delete_mcp: Option<String> = None;
+        for server in self.mcp_servers.clone() {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} — {} {}",
+                    server.name,
+                    server.command,
+                    server.args.join(" ")
+                ));
+                if ui.small_button("Delete").clicked() {
+                    delete_mcp = Some(server.name.clone());
+                }
+            });
+        }
+        if let Some(name) = delete_mcp {
+            self.mcp_servers.retain(|server| server.name != name);
+            match self.mcp_store.save(&self.mcp_servers) {
+                Ok(()) => self.mcp_status = format!("✓ Deleted MCP server “{name}”"),
+                Err(error) => {
+                    self.mcp_status = format!("✗ Could not save MCP servers: {error}")
+                }
+            }
+        }
+        if ui.small_button("Fill REA preset").clicked() {
+            let preset = crate::mcp::rea_preset();
+            self.mcp_form_name = preset.name;
+            self.mcp_form_command = preset.command;
+            self.mcp_form_args = crate::run::format_args(&preset.args);
+            self.mcp_form_env.clear();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(TextEdit::singleline(&mut self.mcp_form_name).desired_width(160.0));
+            ui.label("Command");
+            ui.add(
+                TextEdit::singleline(&mut self.mcp_form_command)
+                    .hint_text("npx / node / /path/to/server")
+                    .desired_width(300.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Arguments");
+            ui.add(
+                TextEdit::singleline(&mut self.mcp_form_args)
+                    .hint_text("-y rea-agents@7.0.0 mcp")
+                    .desired_width(520.0),
+            );
+        });
+        ui.label("Environment (one KEY=value per line)");
+        ui.add(
+            TextEdit::multiline(&mut self.mcp_form_env)
+                .hint_text("API_KEY=…")
+                .desired_width(520.0)
+                .desired_rows(2),
+        );
+        if ui.button("Save MCP Server").clicked() {
+            self.save_mcp_form();
+        }
+        if !self.mcp_status.is_empty() {
+            ui.label(&self.mcp_status);
         }
         ui.add_space(4.0);
 

@@ -126,6 +126,7 @@ Commands are structured `program + args`, never shell strings. The model can sta
 - `src/setup.rs`: first-run prerequisite checks (Ollama tags + `rust-analyzer --version` with timeout), streaming model pulls with progress/cancellation, and fixed-argv rustup install with streamed output.
 - `src/terminal.rs`: user-run PTY terminal (portable-pty) with ANSI stripping, resize, stop/drop cleanup, and capped output events. This is a human shell only; the agent has no shell tool.
 - `src/run.rs`: user-run configurations — per-workspace persisted `RunConfig`s (program/args/env/cwd, owner-only app-data store keyed by canonical workspace, presets for cargo/python/node), shell-like argument tokenizing and `KEY=value` env parsing with validation, workspace-contained cwd resolution, and a PTY `RunHandle` (direct exec, no shell; sanitized inherited environment plus config overrides; ANSI-stripped streamed output; non-blocking exit-code polling). The Run panel is trust-gated and entirely separate from approval-gated agent verification.
+- `src/mcp.rs`: generic MCP client — user-configured stdio servers (`mcp_servers.json`, owner-only, app-data only), newline-delimited JSON-RPC with per-request timeouts and server-stderr tail diagnostics, `tools/list`/`tools/call` flattened to bounded text, namespaced definitions (`mcp_<server>__<tool>`) merged into the agent loop per run (connected at run start, shut down at end). The app only passes servers for trusted workspaces; REA preset included.
 - `src/trust.rs`: persisted trusted-workspace store (`trust.json`, owner-only, canonical-path matching, fail-closed on missing/corrupt data). The app gates three things on it: `LspHandle` never starts rust-analyzer for an untrusted workspace (`new_with_trust`/`set_trusted`, restart-proof), `Workspace.indexing_allowed` defaults false so the agent's `search_codebase` tool returns a structured restricted response instead of building an embedding index, and manual/auto LSP restart is refused with an explanatory status. Trust is granted/revoked from the prompt window, status-bar indicator, and the Setup → Workspace Trust section (including per-entry revocation with immediate LSP stop + diagnostics clear for the current workspace).
 - `src/find.rs`: GUI-free in-file find/replace and go-to-line logic over char indices — normalized matching with lowercase-expansion owner mapping (Unicode-safe ranges), overlapping occurrences, wrap-aware step selection, one-pass replace-all (replacement never rescanned), and `line[:col]` parsing/clamping. The app caches matches per (path, revision, query, case), renders the ⌘F/⌘H bar with all-match highlighting (selected match via `pending_selection`), and applies replacements as recorded buffer edits through the normal dirty/LSP flow.
 - `src/drafts.rs`: autosaved dirty-buffer drafts for crash recovery — owner-only (`0700`/`0600`) hash-named JSON records filtered per workspace, corruption-tolerant loads, temp-file-plus-rename overwrites. The app debounces writes 1.5 s after edits settle, deletes drafts on save/explicit discard/batch-accept, and offers explicit Restore/Discard on the next launch; drafts never auto-apply and never include staged agent proposals.
@@ -171,9 +172,11 @@ Completed: hosted/BYOK provider for the agent loop (OpenAI-compatible streaming,
 
 Completed: multi-server LSP (all detected servers concurrently in mixed workspaces, path routing, per-file encodings, TS7 preflight reporting) and a cached editor minimap with viewport indicator (0.25).
 
+Completed: split editor panes (0.26); Analyzer trend history (previous-report rotation + stable-key diffs) and a generic MCP client for the agent (user-configured stdio servers, trust-gated, REA preset live-verified) (0.27).
+
 The remaining implementation order is:
 
-1. Split panes; multi-cursor needs a custom editor widget (egui `TextEdit` is single-cursor).
-2. TS 7 support when typescript-language-server grows it.
+1. Windows/Linux CI builds + in-app update check (0.28 in progress).
+2. Multi-cursor needs a custom editor widget (egui `TextEdit` is single-cursor); TS 7 support when typescript-language-server grows it.
 
 Two invariants apply throughout: asynchronous results must belong to the current document/task generation, and command approval remains separate from edit approval.

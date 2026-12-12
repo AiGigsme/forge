@@ -11,6 +11,7 @@ pub mod drafts;
 pub mod find;
 pub mod git;
 pub mod lsp;
+pub mod mcp;
 pub mod proposal;
 pub mod retrieval;
 pub mod run;

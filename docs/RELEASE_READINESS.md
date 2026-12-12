@@ -74,9 +74,11 @@ Honest v1 limits: **one server per workspace** (a mixed Rust+Python repo gets ru
 
 ## P2 — breadth, not blockers
 
-- MCP/extensions/plugins, cloud/parallel agents, cross-file Tab jumps
-- Windows/Linux builds, auto-update channel
-- Analyzer trend history (fixed/new findings across runs)
+- MCP client ✅ 0.27 (generic stdio MCP servers configured in app-data, trust-gated, bounded results; REA preset live-verified); extensions/plugins otherwise not built
+- Cloud/parallel agents — wontfix by design (local-first positioning; see blueprint)
+- Cross-file Tab jumps — deferred research (needs cross-file next-action prediction)
+- Windows/Linux builds + auto-update channel — in progress (0.28 CI + update check)
+- Analyzer trend history ✅ 0.27 (previous-report rotation, stable-key new/fixed/persistent diffs)
 
 ## Suggested release train
 
