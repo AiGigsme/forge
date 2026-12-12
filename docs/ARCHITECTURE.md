@@ -174,9 +174,11 @@ Completed: multi-server LSP (all detected servers concurrently in mixed workspac
 
 Completed: split editor panes (0.26); Analyzer trend history (previous-report rotation + stable-key diffs) and a generic MCP client for the agent (user-configured stdio servers, trust-gated, REA preset live-verified) (0.27).
 
+Completed: cross-platform CI (macOS/Linux/Windows build+test, GUI smokes) with tagged-release publishing, plus an in-app update check against the newest GitHub release tag (manual download, no silent self-update) (0.28).
+
 The remaining implementation order is:
 
-1. Windows/Linux CI builds + in-app update check (0.28 in progress).
-2. Multi-cursor needs a custom editor widget (egui `TextEdit` is single-cursor); TS 7 support when typescript-language-server grows it.
+1. Multi-cursor needs a custom editor widget (egui `TextEdit` is single-cursor).
+2. TS 7 support when typescript-language-server grows it; cross-file Tab jumps (research).
 
 Two invariants apply throughout: asynchronous results must belong to the current document/task generation, and command approval remains separate from edit approval.

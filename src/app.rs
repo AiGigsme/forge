@@ -410,6 +410,10 @@ pub struct ForgeApp {
     mcp_form_args: String,
     mcp_form_env: String,
     mcp_status: String,
+    update_receiver: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    update_status: String,
+    update_checked: bool,
+    update_available: bool,
 }
 
 impl ForgeApp {
@@ -730,6 +734,10 @@ impl ForgeApp {
             mcp_form_args: String::new(),
             mcp_form_env: String::new(),
             mcp_status: String::new(),
+            update_receiver: None,
+            update_status: String::new(),
+            update_checked: false,
+            update_available: false,
             theme_setting,
             theme_is_dark,
             persisted_ghost,
@@ -5728,6 +5736,55 @@ impl ForgeApp {
         }
     }
 
+    fn request_update_check(&mut self) {
+        if self.update_receiver.is_some() {
+            return;
+        }
+        self.update_checked = true;
+        self.update_status = "Checking for updates…".to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.update_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = (|| -> Option<String> {
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .user_agent("Forge")
+                    .build()
+                    .ok()?;
+                let response = client
+                    .get("https://api.github.com/repos/AiGigsme/forge/releases/latest")
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let value: Value = response.json().ok()?;
+                value["tag_name"].as_str().map(str::to_owned)
+            })();
+            let _ = sender.send(result);
+        });
+    }
+
+    fn poll_update_check(&mut self) {
+        let Some(receiver) = &self.update_receiver else {
+            return;
+        };
+        if let Ok(tag) = receiver.try_recv() {
+            self.update_receiver = None;
+            self.update_available = tag
+                .as_deref()
+                .is_some_and(|latest| is_newer_version(latest, env!("CARGO_PKG_VERSION")));
+            self.update_status = match &tag {
+                Some(latest) if self.update_available => {
+                    format!("Forge {latest} is available — open the release page to download")
+                }
+                Some(latest) => format!("You’re up to date ({})", latest.trim_start_matches('v')),
+                None => "Could not check for updates (offline or GitHub rate-limited)".to_owned(),
+            };
+        }
+    }
+
     fn poll_run(&mut self) {
         while let Ok(event) = self.run_handle.try_recv() {
             match event {
@@ -6318,6 +6375,29 @@ impl ForgeApp {
         }
         if !self.mcp_status.is_empty() {
             ui.label(&self.mcp_status);
+        }
+        ui.add_space(4.0);
+
+        ui.heading("Updates");
+        if !self.update_checked {
+            self.request_update_check();
+        }
+        ui.horizontal(|ui| {
+            ui.label(format!("Current version: {}", env!("CARGO_PKG_VERSION")));
+            if ui.button("Check for updates").clicked() {
+                self.update_checked = true;
+                self.request_update_check();
+            }
+            if self.update_available {
+                if ui.button("Open releases page").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                        "https://github.com/AiGigsme/forge/releases",
+                    ));
+                }
+            }
+        });
+        if !self.update_status.is_empty() {
+            ui.label(&self.update_status);
         }
         ui.add_space(4.0);
 
@@ -7076,6 +7156,7 @@ impl eframe::App for ForgeApp {
         self.poll_git(context);
         self.poll_draft_autosave();
         self.poll_run();
+        self.poll_update_check();
         if (self.find_open || self.goto_open)
             && context.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -7329,6 +7410,31 @@ fn build_minimap_lines(text: &str, layout: &egui::text::LayoutJob) -> Vec<(u16, 
     lines
 }
 
+/// True when `latest` (a release tag like `v0.29.0`) is a newer dotted
+/// numeric version than `current`.
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    fn parse(version: &str) -> Vec<u64> {
+        version
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|part| {
+                let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse().unwrap_or(0)
+            })
+            .collect()
+    }
+    let (latest_parts, current_parts) = (parse(latest), parse(current));
+    for index in 0..latest_parts.len().max(current_parts.len()) {
+        let newest = latest_parts.get(index).copied().unwrap_or(0);
+        let running = current_parts.get(index).copied().unwrap_or(0);
+        if newest != running {
+            return newest > running;
+        }
+    }
+    false
+}
+
 /// Drafts worth offering for recovery: stored for this workspace and not
 /// already identical to what is on disk.
 fn recoverable_drafts(store: &DraftStore, workspace: &Workspace) -> Vec<Draft> {
@@ -7451,6 +7557,16 @@ mod tests {
         let lengths: Vec<u16> = lines.iter().map(|(len, _)| *len).collect();
         assert_eq!(lengths, vec![12, 0, 16]);
         assert!(lines.iter().any(|(_, color)| *color != Color32::GRAY));
+    }
+
+    #[test]
+    fn newer_version_comparison_handles_tags_and_padding() {
+        assert!(is_newer_version("v0.29.0", "0.28.1"));
+        assert!(is_newer_version("0.28.1", "0.28.0"));
+        assert!(!is_newer_version("v0.28.0", "0.28.0"));
+        assert!(!is_newer_version("v0.27.9", "0.28.0"));
+        assert!(!is_newer_version("0.28", "0.28.0"));
+        assert!(is_newer_version("v1.0", "0.99.9"));
     }
 
     #[test]

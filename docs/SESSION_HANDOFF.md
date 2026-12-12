@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-10, Forge 0.27.0)
+## Current state (2026-12-11, Forge 0.28.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -120,6 +120,10 @@ living state files — update them after changes.
   (needs Node 22/24/26 — this machine's default Node 25 is rejected by
   REA; node@24 keg-only was installed to verify).
 - GitHub repo made public 2026-12-11 (was private since 0.20.0).
+- CI + update check (0.28): GitHub Actions matrix (macOS/Linux/Windows
+  test + release build + Linux/Windows GUI smokes), tagged-release
+  publishing with checksums; Setup → Updates compares the newest
+  release tag with the running version (manual download only).
 
 ## Validation commands
 
@@ -151,9 +155,10 @@ cargo build --release
 
 1. Ghost-text default-on decision once persisted metrics qualify
    (Settings → Ghost Text Metrics shows the live recommendation)
-2. Remaining P1: multi-cursor (needs custom editor widget), TS 7 support
-   when typescript-language-server grows it; live-verify hosted provider
-   with a real API key (guarded ignored test exists)
+2. Remaining: multi-cursor (needs custom editor widget), TS 7 support
+   when typescript-language-server grows it, cross-file Tab jumps
+   (research); live-verify hosted provider with a real API key
+   (guarded ignored test exists)
 
 ## Invariants not to break
 
