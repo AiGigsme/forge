@@ -7,6 +7,7 @@
 //! Meters add per-actor budgets (reserve-then-settle) and an attempt-based
 //! loop guard, correcting the Python `dot_auto.py` gaps A1–A8.
 
+pub mod alerts;
 pub mod dot;
 pub mod fence;
 pub mod meters;
@@ -14,6 +15,7 @@ pub mod policy;
 pub mod server;
 pub mod store;
 
+pub use alerts::{Alert, AlertSink};
 pub use dot::{Action, Control, Decision, Dot, TraceContext};
 pub use fence::{DotBlocked, Fence, GuardError, GuardOutcome};
 pub use meters::{Meters, Trip};

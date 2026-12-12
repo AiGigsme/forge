@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 /// The nine original controls. CPU/actor/cap scoping is a *dimension* of a
 /// rule (`policy::Rule`), not a tenth control.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
     Pass,
@@ -37,6 +37,14 @@ impl Control {
             "tap_dump" | "tap" | "tap-dump" | "secondary_tap" => Self::TapDump,
             other => return Err(format!("unknown control: {other}")),
         })
+    }
+    /// Python dashboard dialect name (tap / bittoss).
+    pub fn python_name(self) -> &'static str {
+        match self {
+            Self::TapDump => "tap",
+            Self::BitToss => "bittoss",
+            other => other.as_str(),
+        }
     }
     pub fn as_str(self) -> &'static str {
         match self {
@@ -159,6 +167,18 @@ impl Decision {
     }
     pub fn label(&self) -> String {
         format!("{}({})", self.action.as_str(), self.reason)
+    }
+    /// Action string in the original Python dashboard/API dialect:
+    /// blocked covers skip/lock/inhibit/bit-toss drops.
+    pub fn python_action(&self) -> &'static str {
+        match self.action {
+            Action::Pass => "pass",
+            Action::PassArmed => "pass(armed)",
+            Action::Skip | Action::Locked | Action::Inhibit | Action::BitTossed => "blocked",
+            Action::Shunted => "shunted",
+            Action::Faked => "faked",
+            Action::Tapped => "tapped",
+        }
     }
 }
 

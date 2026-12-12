@@ -2586,6 +2586,11 @@ impl ForgeApp {
         let Some(request) = self.task.approve_command() else {
             return;
         };
+        crate::dot::emit(
+            "forge.command.approved",
+            Some("command"),
+            json!({"command": request.command_line()}),
+        );
         self.busy = true;
         self.status = format!("Running {}…", request.command_line());
         self.chat.push(ChatEntry::Status(format!(
@@ -2981,6 +2986,11 @@ impl ForgeApp {
             self.chat.push(ChatEntry::Error(self.status.clone()));
             return;
         }
+        crate::dot::emit(
+            "forge.edit.accepted",
+            Some("fs"),
+            json!({"files": batch.proposals.len(), "summary": batch.summary()}),
+        );
 
         let mut editor_error = None;
         for proposal in &batch.proposals {

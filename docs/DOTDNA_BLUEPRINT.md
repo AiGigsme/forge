@@ -1,6 +1,6 @@
 # DotDNA / Dot Auto — Review & Rust Blueprint
 
-Status: **blueprint + v0.1 core scaffold** (2026-12-12). Companion code:
+Status: **blueprint + v0.1 core + 2026-12-12 sprint (M2 Forge hooks, M3 alerts/actor-tokens)**. Companion code:
 `dotdna/` (standalone sibling crate; does not touch Forge yet).
 Inputs reviewed in full: `DoTDNA.docx` (136 paragraphs), `dot_auto.py`,
 `report_dot.py`, the Replit config (`replit`), and `containment_map(1).html`.
@@ -320,3 +320,69 @@ cargo run -- demo               # all nine controls, meters, chain verify, print
 DOTDNA_TOKEN=secret cargo run -- serve   # 127.0.0.1:8787; /containment = updated map
 python3 ../Downloads/report_dot.py      # with DOTDNA_URL/DOTDNA_TOKEN set: compat check
 ```
+
+---
+
+## Addendum 2026-12-12 — real `dotdna.py` reviewed; sprint executed
+
+The missing Python core arrived (`Downloads/dotdna.py`, 730 lines; vendored
+under `dotdna/reference/`). Its contract was probed live (seeded rules,
+global toggles, token auth) before any Rust change. **User direction for
+this sprint, recorded verbatim in intent: the Python is the starting point,
+not a restriction or ceiling.** Compatibility is a floor (existing Python
+clients/dashboard shapes keep working); where Python is flawed, Rust
+deliberately diverges and exceeds it. Divergences are features, not drift.
+
+### What the real Python does (empirically confirmed)
+
+- **Two-tier gating**: seeded rules (`cap=network→skip`, `cap=shell→lock`,
+  `cap=fs→tap`, all rule-enabled) behind seven **global control toggles,
+  all off by default**. First enabled matching rule decides; globally-off
+  → `pass(armed)` and stops. (DOCX "control off = armed" is global, not per-rule.)
+- **Four toggles inert out of the box**: inhibit/bittoss/shunt/plausibility
+  have no seeded rule, and there is no API to add rules — flipping them on
+  the dashboard does nothing. `net-not-allowlisted` matches *all* network.
+- **SQLite WAL + background writer** (unbounded queue), agg counts, taps
+  table; `snapshot()` reads on the shared connection from request threads.
+- **Trace via `contextvars`**: set once, never reset — in-process callers
+  reuse one trace ID forever (bleed); HTTP threads get fresh ones.
+- **Unauthenticated `GET /api/state` and `/stream`** (token only on POST,
+  and only if configured); dashboard reads token from `?t=` URL (B8 confirmed).
+- **Sparse `/api/dot` response** `{trace, control, action}` only.
+- **No persistence of policy/locks/toggles** (restart resets all but seed
+  rules), no hash chain, no meters in core, `_apply(lock)` mutates during decide.
+
+### Sprint changes in Rust (all additive over v0.1)
+
+| Area | Change | Beyond Python because |
+|---|---|---|
+| Policy | Global gates + `params` (bittoss p, shunt to) reconciled; `Policy::seeded()` with 7 **disjoint** rules so every toggle is reachable; field matching (`match_fields`) | Python had 3 rules/4 dead toggles |
+| `set_rule` | Programmatic rules also enable their global (caller intent); seeded stays armed | Two entry points, two intents — dashboard vs code |
+| Server | Dual `/api/control` shapes; `/api/state` gains Python `policy/total/taps/agg` + per-dot `id/trace/ts/control/action` | Python clients work; Rust fields retained |
+| Server | `/api/dot` response keeps Rust decision **and** adds `trace/control/action` (Python dialect, `tap`/`bittoss` names) | Sparse Python response was a limitation |
+| Auth | `GET /api/state` stays token-gated in Rust (deliberate divergence); per-actor tokens `DOTDNA_ACTOR_TOKENS=actor:tok,...` + `DOTDNA_REQUIRE_ACTOR_TOKENS=1` (B7) | Python had one shared token, open GETs |
+| Alerts (M3) | `alerts.rs`: log/file/webhook(http) sinks fired on every blocked dot; `DOTDNA_ALERT_FILE/WEBHOOK/LOG` env | Did not exist in Python (DOCX item 6 was unbuilt) |
+| Heartbeat (M3/B3) | `DOTDNA_HEARTBEAT_SECS` (default 30) writes `<store>.heartbeat` {ts,seq,head} | Dead-man's switch; Python had none |
+| Lock rule | `LOCK` rule hit freezes actor for later dots (Python `_apply` side-effect, done post-seal) | Kept semantics, safer placement |
+| Forge (M2) | `src/dot.rs`: env-gated (`DOTDNA_URL`) fire-and-forget emission at command-approval and batch-accept — the two human chokepoints. No-op when unset | First real integration point |
+| Dashboard | Global toggle switches + lock release, token in page memory only | Python `?t=` pattern not imported |
+
+### Still honest-roadmap (not built, not claimed)
+
+- MCPrs/Zeus/Replit fleet wiring (M2 remainder): Forge hooks exist; the
+  routine executor and sites still need emitters (Python `report_dot.py`
+  works against the Rust server unchanged — verified in M1 smoke).
+- Supabase alert sink (webhook/file/log only); HMAC-signed dots (actor
+  tokens are bearer, not signatures); eBPF/egress sensor (M4); ClickHouse (M5).
+- SSE `/stream` parity: Rust dashboard polls `/api/state` every 4 s instead.
+  Deliberate simplicity, noted — not a regression claim.
+
+### Sprint verification
+
+- `dotdna`: 29 tests pass (policy two-tier/seeded/field-match, alerts
+  file+webhook-refusal, Python-shape control flow end-to-end over HTTP,
+  per-actor token 403/200), clippy `-D warnings` clean, fmt clean.
+- Forge: `cargo test` green incl. new `dot` module tests (payload/enablement).
+- Live smoke: seeded Rust server + original `report_dot.py` + Python-shape
+  toggles + alert file + heartbeat file (see results.tsv).
+

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    alerts::{Alert, AlertSink, NoopSink},
     dot::{Action, Control, Decision, Dot, TraceContext, hash_dot, now_ms, toss_roll},
     meters::Meters,
     policy::{Policy, Rule},
@@ -56,20 +57,40 @@ pub struct Fence {
     policy: Arc<Mutex<Policy>>,
     meters: Arc<Mutex<Meters>>,
     store: Arc<Mutex<Box<dyn Store>>>,
+    alerts: Arc<dyn AlertSink>,
     seed: u64,
     next_seq: Arc<Mutex<u64>>,
 }
 
 impl Fence {
     pub fn new(store: Box<dyn Store>) -> Self {
+        Self::with_policy(store, Policy::new())
+    }
+
+    /// Seeded policy (Python starter rules, all globals armed-off).
+    pub fn seeded(store: Box<dyn Store>) -> Self {
+        Self::with_policy(store, Policy::seeded())
+    }
+
+    fn with_policy(store: Box<dyn Store>, policy: Policy) -> Self {
         let len = store.len() as u64;
         Self {
-            policy: Arc::new(Mutex::new(Policy::new())),
+            policy: Arc::new(Mutex::new(policy)),
             meters: Arc::new(Mutex::new(Meters::new())),
             store: Arc::new(Mutex::new(store)),
+            alerts: Arc::new(NoopSink),
             seed: 0xD07D_A11CE,
             next_seq: Arc::new(Mutex::new(len + 1)),
         }
+    }
+
+    pub fn with_alerts(mut self, alerts: Arc<dyn AlertSink>) -> Self {
+        self.alerts = alerts;
+        self
+    }
+
+    pub fn tap_len(&self) -> usize {
+        self.store.lock().unwrap().tap_len()
     }
 
     pub fn with_seed(mut self, seed: u64) -> Self {
@@ -88,6 +109,9 @@ impl Fence {
     }
     pub fn verify(&self) -> Result<usize, String> {
         self.store.lock().unwrap().verify()
+    }
+    pub fn head(&self) -> String {
+        self.store.lock().unwrap().chain_head()
     }
     pub fn recent(&self, n: usize) -> Vec<Dot> {
         self.store.lock().unwrap().recent(n)
@@ -113,11 +137,16 @@ impl Fence {
         };
         let prev_hash = self.store.lock().unwrap().chain_head();
         let roll = toss_roll(self.seed, seq, &prev_hash);
-        let decision =
-            self.policy
-                .lock()
-                .unwrap()
-                .evaluate(actor, event, cap, cpu, seq, &ctx.trace_id, roll);
+        let decision = self.policy.lock().unwrap().evaluate(
+            actor,
+            event,
+            cap,
+            cpu,
+            Some(&fields),
+            seq,
+            &ctx.trace_id,
+            roll,
+        );
         let mut stamped = fields;
         stamped.insert("decision_action".into(), json!(decision.action.as_str()));
         stamped.insert("decision_control".into(), json!(decision.control.as_str()));
@@ -141,13 +170,28 @@ impl Fence {
             hash: String::new(),
         };
         dot.hash = hash_dot(&dot);
-        let mut store = self.store.lock().unwrap();
-        // Deny decisions must not wait on storage errors to be *reported* to
-        // the caller in-process; persistence failure is surfaced via verify
-        // and the demo/server logs. (Blueprint §5.5: never block on disk.)
-        let _ = store.append(&dot);
-        if decision.action == Action::Tapped {
-            let _ = store.append_tap(&dot);
+        {
+            let mut store = self.store.lock().unwrap();
+            // Deny decisions must not wait on storage errors to be *reported* to
+            // the caller in-process; persistence failure is surfaced via verify
+            // and the demo/server logs. (Blueprint §5.5: never block on disk.)
+            let _ = store.append(&dot);
+            if decision.action == Action::Tapped {
+                let _ = store.append_tap(&dot);
+            }
+        }
+        // Python `_apply(lock)` side-effect, done outside evaluate (&self):
+        // a LOCK-rule hit freezes the actor for *later* dots (this dot is
+        // already blocked and sealed). No-op if already locked.
+        if decision.control == Control::Lock && decision.action == Action::Locked && !decision.armed
+        {
+            self.policy.lock().unwrap().lock_actor(actor);
+        }
+        // Out-of-band alert on every blocked dot (M3/B3). System dots are
+        // never blocked by construction, so no alert loop is possible.
+        if decision.blocked() {
+            self.alerts
+                .alert(&Alert::from_decision(event, actor, &decision));
         }
         decision
     }
@@ -205,6 +249,28 @@ impl Fence {
         self.policy.lock().unwrap().set_rule(rule);
     }
 
+    /// Toggle a control globally (Python dashboard switch). Dotted.
+    pub fn set_global(&self, control: Control, on: bool) {
+        let mut f = Map::new();
+        f.insert("control".into(), json!(control.as_str()));
+        f.insert("on".into(), json!(on));
+        self.system_dot("policy.control", f);
+        self.policy.lock().unwrap().set_global(control, on);
+    }
+
+    /// Update bittoss/shunt params (Python dashboard params). Dotted.
+    pub fn set_params(&self, bittoss_p: Option<f64>, shunt_to: Option<&str>) {
+        let mut f = Map::new();
+        if let Some(p) = bittoss_p {
+            f.insert("bittoss_p".into(), json!(p));
+        }
+        if let Some(to) = shunt_to {
+            f.insert("shunt_to".into(), json!(to));
+        }
+        self.system_dot("policy.params", f);
+        self.policy.lock().unwrap().set_params(bittoss_p, shunt_to);
+    }
+
     /// Replay locks/inhibits/spend from the chain (A4: restart ≠ amnesty).
     pub fn replay(&self) {
         let dots = self.store.lock().unwrap().all();
@@ -230,6 +296,25 @@ impl Fence {
                 "policy.uninhibit" => {
                     if let Some(c) = d.fields.get("target_cap").and_then(Value::as_str) {
                         policy.inhibits.remove(c);
+                    }
+                }
+                "policy.control" => {
+                    let c = d
+                        .fields
+                        .get("control")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let on = d.fields.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    if let Ok(control) = crate::dot::Control::parse(c) {
+                        policy.global_enabled.insert(control, on);
+                    }
+                }
+                "policy.params" => {
+                    if let Some(p) = d.fields.get("bittoss_p").and_then(Value::as_f64) {
+                        policy.bittoss_p = p.clamp(0.0, 1.0);
+                    }
+                    if let Some(to) = d.fields.get("shunt_to").and_then(Value::as_str) {
+                        policy.shunt_to = to.to_owned();
                     }
                 }
                 _ => {}

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dotdna::{
     Control, TraceContext,
+    alerts::{CollectingSink, alerts_from_env, write_heartbeat},
     fence::{Fence, GuardError, GuardOutcome},
     policy::Rule,
     server::{config_from_env, serve},
@@ -13,7 +14,10 @@ use dotdna::{
 use serde_json::json;
 
 fn demo() -> ExitCode {
-    let fence = Fence::new(Box::new(MemStore::new())).with_seed(42);
+    let sink = CollectingSink::default();
+    let fence = Fence::seeded(Box::new(MemStore::new()))
+        .with_seed(42)
+        .with_alerts(std::sync::Arc::new(sink.clone()));
     let show = |label: &str, d: &dotdna::Decision| {
         println!(
             "{label:<28} seq={} {} allowed={} gen={}",
@@ -30,18 +34,23 @@ fn demo() -> ExitCode {
         ctx.trace_id
     );
 
+    // Seeded policy (Python starter rules, globals armed-off): a network
+    // dot is evaluated against the skip rule but passes as pass(armed).
     show(
-        "pass baseline",
-        &fence.dot("agent.net", "zeus.agent1", Some("network"), Some("p0")),
+        "seeded agent.net (armed)",
+        &fence.dot_ctx(
+            &ctx.child(),
+            "agent.net",
+            "zeus.agent1",
+            Some("network"),
+            Some("p0"),
+            Default::default(),
+        ),
     );
-
-    // Armed-but-inert: SKIP installed, disabled — watch it before committing.
-    let mut skip = Rule::new(Control::Skip);
-    skip.enabled = false;
-    skip.event = Some("agent.net".into());
-    fence.set_rule(skip);
+    // Flip the global SKIP gate on (dashboard toggle equivalent): now bites.
+    fence.set_global(Control::Skip, true);
     show(
-        "skip ARMED (off)",
+        "seeded agent.net, skip ON",
         &fence.dot_ctx(
             &ctx.child(),
             "agent.net",
@@ -51,21 +60,7 @@ fn demo() -> ExitCode {
             Default::default(),
         ),
     );
-
-    let mut skip_on = Rule::new(Control::Skip);
-    skip_on.event = Some("agent.net".into());
-    fence.set_rule(skip_on);
-    show(
-        "skip ON",
-        &fence.dot_ctx(
-            &ctx.child(),
-            "agent.net",
-            "zeus.agent1",
-            Some("network"),
-            None,
-            Default::default(),
-        ),
-    );
+    fence.set_global(Control::Skip, false);
 
     // Lock freezes the actor across all later dots until released.
     fence.lock_actor("z3");
@@ -179,6 +174,10 @@ fn demo() -> ExitCode {
         }
     }
     println!(
+        "alerts fired (blocked dots): {}",
+        sink.alerts.lock().unwrap().len()
+    );
+    println!(
         "serve it:  DOTDNA_TOKEN=<secret> cargo run -- serve   # then open http://127.0.0.1:8787/containment"
     );
     ExitCode::SUCCESS
@@ -212,8 +211,30 @@ fn serve_cmd() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let fence = Arc::new(Fence::new(store));
+    let fence = Arc::new(Fence::seeded(store).with_alerts(alerts_from_env()));
     fence.replay();
+    // Dead-man heartbeat (B3): external watchers alarm on staleness.
+    let hb_secs: u64 = std::env::var("DOTDNA_HEARTBEAT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    if hb_secs > 0 {
+        let hb_path = format!("{path}.heartbeat");
+        let _ = write_heartbeat(&hb_path, fence.store_len() as u64, &fence.head());
+        let hb_fence = fence.clone();
+        let hb_path_thread = hb_path.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(hb_secs));
+                let _ = write_heartbeat(
+                    &hb_path_thread,
+                    hb_fence.store_len() as u64,
+                    &hb_fence.head(),
+                );
+            }
+        });
+        println!("heartbeat -> {hb_path} every {hb_secs}s");
+    }
     println!(
         "replayed {} dots from {path} (locks/spend restored)",
         fence.store_len()

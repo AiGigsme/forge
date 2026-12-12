@@ -20,6 +20,9 @@ pub trait Store: Send {
     fn all(&self) -> Vec<Dot>;
     fn chain_head(&self) -> String;
     fn len(&self) -> usize;
+    fn tap_len(&self) -> usize {
+        0
+    }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -91,6 +94,9 @@ impl Store for MemStore {
     }
     fn len(&self) -> usize {
         self.dots.len()
+    }
+    fn tap_len(&self) -> usize {
+        self.tap.len()
     }
     fn verify(&self) -> Result<usize, String> {
         verify_slice(&self.dots)
