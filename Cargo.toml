@@ -48,3 +48,10 @@ tempfile = "3.27.0"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# winit on Linux needs an explicit display backend feature; without x11/wayland
+# it hits compile_error!("platform not supported") (found via GitHub Actions,
+# same fix as FileMap's CI). NOTE: this target table must stay after
+# [dependencies] or the entries above it get swallowed into the target table.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "x11", "wayland"] }
