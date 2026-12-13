@@ -316,7 +316,8 @@ need, not taste.
 ```sh
 cd dotdna
 cargo test                      # core + server tests
-cargo run -- demo               # all nine controls, meters, chain verify, printed
+cargo run -- demo               # S1-S10 live scenarios: controls, meters, HTTP, Forge payload, ledger
+cargo run -- report [store]     # ledger report: verify, per-actor/event counts, replayed locks/spend
 DOTDNA_TOKEN=secret cargo run -- serve   # 127.0.0.1:8787; /containment = updated map
 python3 ../Downloads/report_dot.py      # with DOTDNA_URL/DOTDNA_TOKEN set: compat check
 ```

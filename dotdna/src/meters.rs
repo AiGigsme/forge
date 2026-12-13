@@ -47,6 +47,11 @@ impl Meters {
     pub fn reserved(&self, actor: &str) -> f64 {
         self.reserved.get(actor).copied().unwrap_or(0.0)
     }
+    pub fn spend_snapshot(&self) -> Vec<(String, f64)> {
+        let mut v: Vec<(String, f64)> = self.spent.iter().map(|(a, s)| (a.clone(), *s)).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
     pub fn restore_spent(&mut self, actor: &str, usd: f64) {
         *self.spent.entry(actor.to_owned()).or_default() += usd;
     }

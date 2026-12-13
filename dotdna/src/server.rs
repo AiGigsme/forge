@@ -482,6 +482,28 @@ pub fn parse_actor_tokens(spec: &str) -> std::collections::HashMap<String, Strin
         .collect()
 }
 
+/// Bind (ephemeral when port=0) and serve on a background thread.
+/// Used by the demo/manager program; returns the bound port.
+pub fn spawn_server(
+    fence: Arc<Fence>,
+    cfg: ServerConfig,
+) -> Result<(u16, std::thread::JoinHandle<()>), String> {
+    if !is_loopback_host(&cfg.host) && cfg.port == 0 && cfg.token.is_empty() {
+        return Err("refusing ephemeral non-loopback spawn without token".into());
+    }
+    let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))
+        .map_err(|e| format!("bind {}:{} failed: {e}", cfg.host, cfg.port))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let cfg = Arc::new(cfg);
+    let join = std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let (f, c) = (fence.clone(), (*cfg).clone_cfg());
+            std::thread::spawn(move || handle(s, f, c));
+        }
+    });
+    Ok((port, join))
+}
+
 pub fn config_from_env() -> ServerConfig {
     ServerConfig {
         host: std::env::var("DOTDNA_HOST").unwrap_or_else(|_| "127.0.0.1".into()),

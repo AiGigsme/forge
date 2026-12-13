@@ -89,6 +89,9 @@ impl Fence {
         self
     }
 
+    pub fn spend_snapshot(&self) -> Vec<(String, f64)> {
+        self.meters.lock().unwrap().spend_snapshot()
+    }
     pub fn tap_len(&self) -> usize {
         self.store.lock().unwrap().tap_len()
     }
