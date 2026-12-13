@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-11, Forge 0.28.0)
+## Current state (2026-12-13, Forge 0.29.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -124,6 +124,12 @@ living state files — update them after changes.
   test + release build + Linux/Windows GUI smokes), tagged-release
   publishing with checksums; Setup → Updates compares the newest
   release tag with the running version (manual download only).
+- Notarized macOS builds (0.29): `make_app.sh` auto-detects a Developer
+  ID identity, signs with hardened runtime, and with `NOTARIZE=1
+  NOTARY_PROFILE=filemap-notary` submits/staples/verifies via spctl.
+  Local 0.29.0 build notarized (Accepted); CI release assets stay
+  ad-hoc unless cert secrets are configured — overwrite the macOS
+  asset with the locally notarized zip after tagging.
 
 ## Validation commands
 

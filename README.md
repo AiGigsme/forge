@@ -124,7 +124,7 @@ The editor supports tabs, normal text selection/editing shortcuts, undo/redo thr
 - Bracket matching: the bracket pair at the cursor (or just before it) is highlighted in the editor
 - Hosted/BYOK agent provider: OpenAI-compatible SSE streaming with fragmented tool-call assembly, provider-specific tool-call/tool-message wire shapes, and env-resolved credentials (never persisted); all existing review/checkpoint/approval invariants apply unchanged in hosted mode
 - Larger/binary files: text files up to 2 MiB open editable; binary or larger files open as read-only previews (lossy first-64 KiB) that can never overwrite the original
-- macOS packaging script (`scripts/make_app.sh`) producing a signed `.app` bundle and optional zip
+- macOS packaging script (`scripts/make_app.sh`) producing a signed `.app` bundle and optional zip; with a Developer ID identity in the keychain it signs with the hardened runtime, and `NOTARIZE=1 NOTARY_PROFILE=<profile> ./scripts/make_app.sh --zip` additionally submits for Apple notarization, staples the ticket, and verifies with `spctl` (local release builds are notarized; CI builds remain ad-hoc)
 - Bounded eight-step agent loop with conversation and tool history
 - Workspace tools: `list_files`, `read_file`, `search_files`, `search_codebase`, `get_diagnostics`, `request_command`, `propose_edit`, and `propose_batch`
 - Local hybrid retrieval index with declaration-aware chunks, content-hash incremental updates, Ollama embeddings, exact-token boosting, and ranked path/line citations
