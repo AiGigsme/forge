@@ -60,6 +60,7 @@ enum CenterMode {
     Git,
     Run,
     Settings,
+    Debug,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,7 @@ enum PaletteAction {
     OpenSettings,
     ToggleExplorer,
     ToggleAgentPanel,
+    OpenDebugPanel,
 }
 
 enum ChatEntry {
@@ -414,6 +416,20 @@ pub struct ForgeApp {
     update_status: String,
     update_checked: bool,
     update_available: bool,
+    debug_handle: crate::debug::DebugHandle,
+    debug_status: String,
+    debug_error: Option<String>,
+    debug_running: bool,
+    debug_thread_id: Option<u64>,
+    debug_frames: Vec<crate::debug::StackFrame>,
+    debug_variables: Vec<(String, String)>,
+    debug_output: String,
+    debug_breakpoints: std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<usize>>,
+    debug_stopped: Option<(PathBuf, usize)>,
+    debug_form_program: String,
+    debug_form_args: String,
+    debug_form_cwd: String,
+    debug_stop_on_entry: bool,
 }
 
 impl ForgeApp {
@@ -430,6 +446,7 @@ impl ForgeApp {
         terminal: TerminalHandle,
         git: GitHandle,
         run: RunHandle,
+        debug_handle: crate::debug::DebugHandle,
         initial_file: Option<PathBuf>,
     ) -> Self {
         let session_settings = SessionSettings::load();
@@ -549,6 +566,7 @@ impl ForgeApp {
         let trust_store = TrustStore::new();
         let workspace_trusted = trust_store.is_trusted(workspace.root());
         workspace.set_indexing_allowed(workspace_trusted);
+        let debug_form_program = default_debug_program(workspace.root());
         let run_store = RunConfigStore::new();
         let run_configs = run_store.load(workspace.root());
         let run_selected = run_configs.first().map(|config| config.name.clone());
@@ -738,6 +756,20 @@ impl ForgeApp {
             update_status: String::new(),
             update_checked: false,
             update_available: false,
+            debug_handle,
+            debug_status: String::new(),
+            debug_error: None,
+            debug_running: false,
+            debug_thread_id: None,
+            debug_frames: Vec::new(),
+            debug_variables: Vec::new(),
+            debug_output: String::new(),
+            debug_breakpoints: std::collections::BTreeMap::new(),
+            debug_stopped: None,
+            debug_form_program,
+            debug_form_args: String::new(),
+            debug_form_cwd: String::new(),
+            debug_stop_on_entry: true,
             theme_setting,
             theme_is_dark,
             persisted_ghost,
@@ -1732,6 +1764,9 @@ impl ForgeApp {
             PaletteAction::ToggleAgentPanel => {
                 self.show_agent_panel = !self.show_agent_panel;
                 self.mark_session_dirty();
+            }
+            PaletteAction::OpenDebugPanel => {
+                self.center_mode = CenterMode::Debug;
             }
             PaletteAction::StopTask => {
                 self.agent.stop();
@@ -2941,6 +2976,7 @@ impl ForgeApp {
                     self.workspace = workspace;
                     self.workspace.set_indexing_allowed(trusted);
                     self.reset_run_for_workspace();
+                    self.reset_debug_for_workspace();
                     self.draft_recovery =
                         recoverable_drafts(&self.draft_store, &self.workspace);
                     self.documents.clear();
@@ -3148,6 +3184,9 @@ impl ForgeApp {
                 }
                 if ui.button("Settings").clicked() {
                     self.center_mode = CenterMode::Settings;
+                }
+                if ui.button("Debug").clicked() {
+                    self.center_mode = CenterMode::Debug;
                 }
                 if ui.button("Git").clicked() {
                     self.center_mode = CenterMode::Git;
@@ -3648,6 +3687,7 @@ impl ForgeApp {
                 ui.selectable_value(&mut self.center_mode, CenterMode::Setup, "Setup");
                 ui.selectable_value(&mut self.center_mode, CenterMode::Run, "Run");
                 ui.selectable_value(&mut self.center_mode, CenterMode::Settings, "Settings");
+                ui.selectable_value(&mut self.center_mode, CenterMode::Debug, "Debug");
                 if ui
                     .selectable_value(&mut self.center_mode, CenterMode::Git, "Git")
                     .clicked()
@@ -3667,6 +3707,7 @@ impl ForgeApp {
                 CenterMode::Setup => self.show_setup(ui),
                 CenterMode::Run => self.show_run(ui),
                 CenterMode::Settings => self.show_settings(ui),
+                CenterMode::Debug => self.show_debug(ui),
                 CenterMode::Git => self.show_git(ui),
             }
         });
@@ -4223,6 +4264,25 @@ impl ForgeApp {
                 }
             }
         }
+        // Debugger stopped-line highlight (0.30).
+        if let Some((stopped_path, stopped_line)) = &self.debug_stopped {
+            if *stopped_path == document.path && *stopped_line >= 1 {
+                let rope = document.buffer.rope();
+                let line_index = (stopped_line - 1).min(rope.len_lines().saturating_sub(1));
+                let start = rope.line_to_char(line_index);
+                let end = if line_index + 1 < rope.len_lines() {
+                    rope.line_to_char(line_index + 1)
+                } else {
+                    rope.len_chars()
+                };
+                if end > start {
+                    decorations.push(DiagnosticDecoration {
+                        range: rope.char_to_byte(start)..rope.char_to_byte(end),
+                        color: Color32::from_rgb(90, 200, 120),
+                    });
+                }
+            }
+        }
         document.set_diagnostic_decorations(decorations);
         if let Err(error) = document.refresh_syntax() {
             self.status = format!("Syntax parsing failed: {error}");
@@ -4459,6 +4519,7 @@ impl ForgeApp {
         }
         let mut first_visible_line: Option<usize> = None;
         let mut last_visible_line = 0usize;
+        let mut visible_rows: Vec<(usize, egui::Rect)> = Vec::new();
         if let Some(galley) = output_galley.as_ref() {
             let painter = ui.painter_at(editor_frame_rect);
             let visible = ui.clip_rect();
@@ -4474,6 +4535,7 @@ impl ForgeApp {
                         first_visible_line = Some(line_number);
                     }
                     last_visible_line = line_number;
+                    visible_rows.push((line_number, screen_rect));
                 }
                 if first_in_line && screen_rect.intersects(visible) {
                     painter.text(
@@ -4483,12 +4545,42 @@ impl ForgeApp {
                         FontId::monospace(12.0),
                         Color32::from_rgb(110, 118, 135),
                     );
+                    if self
+                        .debug_breakpoints
+                        .get(&document.path)
+                        .is_some_and(|lines| lines.contains(&line_number))
+                    {
+                        painter.circle_filled(
+                            egui::pos2(editor_frame_rect.left() + 10.0, screen_rect.center().y),
+                            4.0,
+                            Color32::from_rgb(230, 90, 90),
+                        );
+                    }
                 }
                 if row.ends_with_newline {
                     line_number += 1;
                     first_in_line = true;
                 } else {
                     first_in_line = false;
+                }
+            }
+        }
+
+        // Gutter click toggles a breakpoint on that line (debugger, 0.30).
+        let mut breakpoint_toggle: Option<usize> = None;
+        if ui.input(|input| input.pointer.any_click()) {
+            if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+                let gutter_right = editor_frame_rect.left() + 54.0;
+                if pos.x >= editor_frame_rect.left()
+                    && pos.x < gutter_right
+                    && editor_frame_rect.contains(pos)
+                {
+                    if let Some((line, _)) = visible_rows
+                        .iter()
+                        .find(|(_, rect)| pos.y >= rect.top() && pos.y < rect.bottom())
+                    {
+                        breakpoint_toggle = Some(*line);
+                    }
                 }
             }
         }
@@ -4586,6 +4678,10 @@ impl ForgeApp {
             self.lsp.change_document(change.0, change.1, change.2, change.3);
         }
         self.maybe_submit_completion(ui.ctx());
+        if let Some(line) = breakpoint_toggle {
+            let path = self.documents[index].path.clone();
+            self.toggle_breakpoint(path, line);
+        }
         if back {
             self.navigate_history(false);
             return;
@@ -6415,6 +6511,420 @@ impl ForgeApp {
         }
     }
 
+    fn poll_debug(&mut self) {
+        use crate::debug::DebugEvent;
+        while let Ok(event) = self.debug_handle.try_recv_event() {
+            match event {
+                DebugEvent::Launched => {
+                    self.debug_running = true;
+                    self.debug_error = None;
+                    self.debug_status = "Debugging…".to_owned();
+                }
+                DebugEvent::Stopped { reason, thread_id } => {
+                    self.debug_running = true;
+                    if thread_id.is_some() {
+                        self.debug_thread_id = thread_id;
+                    }
+                    self.debug_status = format!("Stopped ({reason})");
+                }
+                DebugEvent::Frames { frames, variables } => {
+                    self.debug_frames = frames;
+                    self.debug_variables = variables;
+                    if let Some(frame) = self.debug_frames.first().cloned() {
+                        if let (Some(path), Some(line)) = (frame.path.clone(), frame.line) {
+                            self.debug_stopped = Some((path.clone(), line));
+                            self.open_debug_location(&path, line);
+                        }
+                    }
+                }
+                DebugEvent::Exited { exit_code } => {
+                    self.debug_status = format!(
+                        "Program exited ({})",
+                        exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "code unknown".to_owned())
+                    );
+                    self.debug_stopped = None;
+                }
+                DebugEvent::Terminated => {
+                    self.debug_running = false;
+                    self.debug_status = "Debug session ended".to_owned();
+                    self.debug_stopped = None;
+                    self.debug_frames.clear();
+                    self.debug_variables.clear();
+                    self.debug_thread_id = None;
+                }
+                DebugEvent::Output { text } => {
+                    append_capped_output(&mut self.debug_output, &text);
+                }
+                DebugEvent::Breakpoints { path, verified } => {
+                    let count = verified.iter().filter(|value| **value).count();
+                    self.debug_status = format!(
+                        "Breakpoints in {}: {count}/{} verified",
+                        self.workspace.display_path(&path),
+                        verified.len()
+                    );
+                }
+                DebugEvent::Error(message) => {
+                    self.debug_error = Some(message);
+                    self.debug_running = false;
+                }
+            }
+        }
+    }
+
+    fn open_debug_location(&mut self, path: &Path, line: usize) {
+        let Ok(resolved) = self.workspace.resolve(path) else {
+            return;
+        };
+        self.open_file(&resolved);
+        if let Some(index) = self.documents.iter().position(|doc| doc.path == resolved) {
+            let rope = self.documents[index].buffer.rope();
+            let line_index = line
+                .saturating_sub(1)
+                .min(rope.len_lines().saturating_sub(1));
+            let char_index = rope.line_to_char(line_index);
+            self.pending_cursor = Some((resolved, char_index));
+        }
+    }
+
+    fn toggle_breakpoint(&mut self, path: PathBuf, line: usize) {
+        {
+            let lines = self.debug_breakpoints.entry(path.clone()).or_default();
+            if lines.contains(&line) {
+                lines.remove(&line);
+            } else {
+                lines.insert(line);
+            }
+            if lines.is_empty() {
+                self.debug_breakpoints.remove(&path);
+            }
+        }
+        let current = self
+            .debug_breakpoints
+            .get(&path)
+            .map(|lines| lines.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        self.debug_handle.set_breakpoints(path, current);
+    }
+
+    fn start_debug(&mut self) {
+        if !self.workspace_trusted {
+            self.debug_error = Some(
+                "Workspace is untrusted — trust it in Setup before debugging".to_owned(),
+            );
+            return;
+        }
+        if self.debug_running {
+            return;
+        }
+        let program_text = self.debug_form_program.trim().to_owned();
+        if program_text.is_empty() {
+            self.debug_error = Some(
+                "Set the program to debug (build it first, e.g. with cargo build)".to_owned(),
+            );
+            return;
+        }
+        let args = match crate::run::parse_args(&self.debug_form_args) {
+            Ok(args) => args,
+            Err(error) => {
+                self.debug_error = Some(error);
+                return;
+            }
+        };
+        let config = crate::run::RunConfig {
+            name: "debug".to_owned(),
+            program: program_text,
+            args,
+            env: Vec::new(),
+            cwd: self.debug_form_cwd.clone(),
+        };
+        let resolved = match crate::run::validate_config(&config, self.workspace.root()) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.debug_error = Some(error);
+                return;
+            }
+        };
+        let program = {
+            let candidate = PathBuf::from(&resolved.program);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                self.workspace.root().join(candidate)
+            }
+        };
+        if !program.is_file() {
+            self.debug_error = Some(format!(
+                "Program not found: {} (build it first, e.g. with cargo build)",
+                self.workspace.display_path(&program)
+            ));
+            return;
+        }
+        let breakpoints = self
+            .debug_breakpoints
+            .iter()
+            .map(|(path, lines)| (path.clone(), lines.iter().copied().collect::<Vec<_>>()))
+            .collect();
+        self.debug_error = None;
+        self.debug_status = "Launching…".to_owned();
+        self.debug_output.push_str(&format!(
+            "$ {} {}\n",
+            resolved.program,
+            resolved.args.join(" ")
+        ));
+        let sent = self.debug_handle.launch(crate::debug::DebugLaunchConfig {
+            program,
+            args: resolved.args,
+            cwd: resolved.cwd,
+            stop_on_entry: self.debug_stop_on_entry,
+            env: resolved.env,
+            breakpoints,
+        });
+        if !sent {
+            self.debug_error = Some("Debug driver is not available".to_owned());
+            self.debug_status.clear();
+        }
+    }
+
+    fn reset_debug_for_workspace(&mut self) {
+        self.debug_handle.stop();
+        self.debug_running = false;
+        self.debug_frames.clear();
+        self.debug_variables.clear();
+        self.debug_stopped = None;
+        self.debug_thread_id = None;
+        self.debug_breakpoints.clear();
+        self.debug_status.clear();
+        self.debug_error = None;
+        self.debug_output.clear();
+        self.debug_form_program = default_debug_program(self.workspace.root());
+        self.debug_form_args.clear();
+        self.debug_form_cwd.clear();
+        self.debug_stop_on_entry = true;
+    }
+
+    fn show_debug(&mut self, ui: &mut egui::Ui) {
+        #[derive(Clone)]
+        enum DebugAction {
+            None,
+            Start,
+            Continue,
+            StepOver,
+            StepInto,
+            Pause,
+            Stop,
+            Browse,
+            ClearBreakpoints(PathBuf),
+            OpenFrame(crate::debug::StackFrame),
+        }
+        let mut action = DebugAction::None;
+        let running = self.debug_running;
+        let thread_id = self.debug_thread_id.unwrap_or(1);
+
+        ui.heading("Debug");
+        ui.label(
+            RichText::new(
+                "User-run debugging (lldb-dap/codelldb) — like Run, it executes workspace code and is trust-gated. The agent cannot debug.",
+            )
+            .small()
+            .color(Color32::from_rgb(145, 155, 175)),
+        );
+        if !self.workspace_trusted {
+            ui.label(
+                RichText::new(
+                    "⚠ This workspace is untrusted: debugging is disabled until you trust it in Setup.",
+                )
+                .color(Color32::from_rgb(229, 192, 123)),
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("Program");
+            ui.add(
+                TextEdit::singleline(&mut self.debug_form_program)
+                    .hint_text("target/debug/<binary>")
+                    .desired_width(360.0),
+            );
+            if ui.small_button("Browse…").clicked() {
+                action = DebugAction::Browse;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Arguments");
+            ui.add(
+                TextEdit::singleline(&mut self.debug_form_args)
+                    .hint_text("--flag value")
+                    .desired_width(420.0),
+            );
+            ui.label("Working dir");
+            ui.add(
+                TextEdit::singleline(&mut self.debug_form_cwd)
+                    .hint_text(". or subfolder")
+                    .desired_width(160.0),
+            );
+        });
+        ui.checkbox(&mut self.debug_stop_on_entry, "Stop on entry");
+        if let Some(error) = &self.debug_error {
+            ui.label(RichText::new(error).color(Color32::from_rgb(220, 110, 110)));
+        }
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.workspace_trusted && !running, |ui| {
+                if ui.button("▶ Start Debugging").clicked() {
+                    action = DebugAction::Start;
+                }
+            });
+            ui.add_enabled_ui(running, |ui| {
+                if ui.button("Continue").clicked() {
+                    action = DebugAction::Continue;
+                }
+                if ui.button("Step Over").clicked() {
+                    action = DebugAction::StepOver;
+                }
+                if ui.button("Step Into").clicked() {
+                    action = DebugAction::StepInto;
+                }
+                if ui.button("Pause").clicked() {
+                    action = DebugAction::Pause;
+                }
+                if ui.button("Stop").clicked() {
+                    action = DebugAction::Stop;
+                }
+            });
+            if running {
+                ui.spinner();
+            }
+            if !self.debug_status.is_empty() {
+                ui.label(&self.debug_status);
+            }
+        });
+        ui.label(
+            RichText::new("Click a line number in the editor gutter to toggle a breakpoint.")
+                .small()
+                .color(Color32::from_rgb(145, 155, 175)),
+        );
+
+        if !self.debug_breakpoints.is_empty() {
+            ui.heading("Breakpoints");
+            let files: Vec<(PathBuf, Vec<usize>)> = self
+                .debug_breakpoints
+                .iter()
+                .map(|(path, lines)| (path.clone(), lines.iter().copied().collect::<Vec<_>>()))
+                .collect();
+            for (path, lines) in &files {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}:{}",
+                        self.workspace.display_path(path),
+                        lines
+                            .iter()
+                            .map(|line| line.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                    if ui.small_button("Clear").clicked() {
+                        action = DebugAction::ClearBreakpoints(path.clone());
+                    }
+                });
+            }
+        }
+
+        if !self.debug_frames.is_empty() {
+            ui.heading("Call Stack");
+            for frame in self.debug_frames.clone() {
+                let location = match (&frame.path, frame.line) {
+                    (Some(path), Some(line)) => {
+                        format!("{}:{}", self.workspace.display_path(path), line)
+                    }
+                    _ => String::new(),
+                };
+                if ui
+                    .selectable_label(false, format!("{} {location}", frame.name))
+                    .clicked()
+                {
+                    action = DebugAction::OpenFrame(frame);
+                }
+            }
+            ui.label(
+                RichText::new("(variables below are for the top frame)")
+                    .small()
+                    .color(Color32::from_rgb(145, 155, 175)),
+            );
+        }
+        if !self.debug_variables.is_empty() {
+            ui.heading("Variables");
+            ScrollArea::vertical()
+                .id_salt("debug_variables")
+                .max_height(160.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (name, value) in &self.debug_variables {
+                        ui.label(RichText::new(format!("{name} = {value}")).monospace().small());
+                    }
+                });
+        }
+
+        ui.heading("Debug Output");
+        ScrollArea::vertical()
+            .id_salt("debug_output")
+            .max_height(220.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.debug_output.is_empty() {
+                    ui.label("(no output yet — Start Debugging to launch)");
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.debug_output).monospace().small(),
+                        )
+                        .wrap_mode(TextWrapMode::Extend)
+                        .selectable(true),
+                    );
+                }
+            });
+        if ui.small_button("Clear output").clicked() {
+            self.debug_output.clear();
+        }
+
+        match action {
+            DebugAction::None => {}
+            DebugAction::Start => self.start_debug(),
+            DebugAction::Continue => {
+                self.debug_handle.continue_thread(thread_id);
+            }
+            DebugAction::StepOver => {
+                self.debug_handle.step_over(thread_id);
+            }
+            DebugAction::StepInto => {
+                self.debug_handle.step_into(thread_id);
+            }
+            DebugAction::Pause => {
+                self.debug_handle.pause(thread_id);
+            }
+            DebugAction::Stop => {
+                self.debug_handle.stop();
+                self.debug_status = "Stopping…".to_owned();
+            }
+            DebugAction::Browse => {
+                if let Some(picked) = rfd::FileDialog::new()
+                    .set_directory(self.workspace.root())
+                    .pick_file()
+                {
+                    self.debug_form_program = self.workspace.display_path(&picked);
+                }
+            }
+            DebugAction::ClearBreakpoints(path) => {
+                self.debug_breakpoints.remove(&path);
+                self.debug_handle.set_breakpoints(path, Vec::new());
+            }
+            DebugAction::OpenFrame(frame) => {
+                if let (Some(path), Some(line)) = (frame.path.clone(), frame.line) {
+                    self.debug_stopped = Some((path.clone(), line));
+                    self.open_debug_location(&path, line);
+                }
+            }
+        }
+    }
+
     fn show_terminal_panel(&mut self, ui: &mut egui::Ui) {
         if !self.terminal_open {
             return;
@@ -6641,6 +7151,7 @@ impl ForgeApp {
             ("Open Settings", PaletteAction::OpenSettings),
             ("Toggle Explorer Panel", PaletteAction::ToggleExplorer),
             ("Toggle Agent Panel", PaletteAction::ToggleAgentPanel),
+            ("Open Debug Panel", PaletteAction::OpenDebugPanel),
         ];
         let mut selected = None;
         let mut submit = false;
@@ -7156,6 +7667,7 @@ impl eframe::App for ForgeApp {
         self.poll_git(context);
         self.poll_draft_autosave();
         self.poll_run();
+        self.poll_debug();
         self.poll_update_check();
         if (self.find_open || self.goto_open)
             && context.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -7433,6 +7945,27 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
         }
     }
     false
+}
+
+fn default_debug_program(root: &Path) -> String {
+    if root.join("Cargo.toml").is_file() {
+        if let Some(name) = root.file_name().map(|name| name.to_string_lossy().into_owned()) {
+            return format!("target/debug/{name}");
+        }
+    }
+    String::new()
+}
+
+fn append_capped_output(buffer: &mut String, text: &str) {
+    buffer.push_str(text);
+    if buffer.len() > 200_000 {
+        let total_chars = buffer.chars().count();
+        let keep_chars = (total_chars / 2).max(1);
+        let skip = total_chars - keep_chars;
+        if let Some((byte_index, _)) = buffer.char_indices().nth(skip) {
+            buffer.drain(..byte_index);
+        }
+    }
 }
 
 /// Drafts worth offering for recovery: stored for this workspace and not

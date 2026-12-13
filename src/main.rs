@@ -7,6 +7,7 @@ use forge::{
     command::{CommandHandle, CommandPolicy},
     completion::CompletionHandle,
     git::GitHandle,
+    debug::DebugHandle,
     run::RunHandle,
     session::SessionSettings,
     setup::SetupHandle,
@@ -40,6 +41,7 @@ fn main() -> anyhow::Result<()> {
     let terminal = TerminalHandle::new();
     let git = GitHandle::new();
     let run = RunHandle::new();
+    let debug = DebugHandle::new();
     let summary = SummaryHandle::new();
 
     let options = eframe::NativeOptions {
@@ -68,6 +70,7 @@ fn main() -> anyhow::Result<()> {
                 terminal,
                 git,
                 run,
+                debug,
                 initial_file,
             )))
         }),

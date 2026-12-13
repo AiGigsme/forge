@@ -5,6 +5,7 @@ pub mod batch;
 pub mod checkpoint;
 pub mod completion;
 pub mod command;
+pub mod debug;
 pub mod diagnostics;
 pub mod document;
 pub mod drafts;

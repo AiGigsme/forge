@@ -16,7 +16,7 @@ Machine note: the shared helpers named in `AGENTS.md` (`tools/level.py`,
 wait on them. `tools/MEMORY.md`, `tools/NOTES.md`, and `tools/results.tsv` are the
 living state files — update them after changes.
 
-## Current state (2026-12-13, Forge 0.29.0)
+## Current state (2026-12-13, Forge 0.30.0)
 
 - Native Rust AI editor: egui/eframe 0.38 + wgpu, rope buffer, tree-sitter
   (Rust/Python/JS/TS/TSX/JSON), line gutter, inline diagnostics.
@@ -128,6 +128,14 @@ living state files — update them after changes.
   ID identity, signs with hardened runtime, and with `NOTARIZE=1
   NOTARY_PROFILE=filemap-notary` submits/staples/verifies via spctl.
   Local 0.29.0 build notarized (Accepted); CI release assets stay
+  ad-hoc (local notarized zip replaces the macOS asset post-tag).
+- Debugger v1 (0.30): DAP client (`src/debug.rs`) — codelldb/CLT
+  lldb-dap resolution, deferred-launch sequencing (initialize →
+  launch no-wait → initialized event installs breakpoints →
+  configurationDone), gutter-click breakpoints, stopped-line frame
+  navigation, variables. Trust-gated like Run. Fake-adapter test
+  verifies the full flow; real adapters stall at process launch
+  inside sandboxed/agent environments (verified to launch point).
   ad-hoc unless cert secrets are configured — overwrite the macOS
   asset with the locally notarized zip after tagging.
 
@@ -153,6 +161,7 @@ cargo test --test polyglot_lsp_integration -- --ignored
 cargo test --test hosted_provider_integration -- --ignored
 cargo test --test mcp_integration -- --ignored
 FORGE_TEST_REA_MCP=1 cargo test --test mcp_integration rea_mcp -- --ignored
+cargo test --test debug_integration -- --ignored
 cargo build --release
 ./scripts/make_app.sh --zip
 ```
