@@ -7,7 +7,6 @@ pub mod completion;
 pub mod command;
 pub mod diagnostics;
 pub mod document;
-pub mod dot;
 pub mod drafts;
 pub mod find;
 pub mod git;
